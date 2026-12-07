@@ -34,7 +34,9 @@ func (s *Studio) discoverSchema() error {
 		}
 
 		info := s.buildModelFromGormSchema(sch)
+		info.ReadOnly = s.isTableReadOnly(info.TableName)
 		info.Indexes = s.discoverIndexes(info.TableName)
+		s.enrichForeignKeysFromDB(info)
 		if _, exists := models[info.TableName]; !exists {
 			order = append(order, info.TableName)
 		}
@@ -56,9 +58,33 @@ func (s *Studio) discoverSchema() error {
 					continue
 				}
 				info := s.buildModelFromTable(tbl)
+				info.ReadOnly = s.isTableReadOnly(tbl)
 				info.Indexes = s.discoverIndexes(tbl)
+				s.enrichForeignKeysFromDB(info)
 				models[tbl] = info
 				order = append(order, tbl)
+			}
+		}
+	}
+
+	// 3. Cross-link HasMany / HasOne relations onto child table columns if not already set
+	for _, parent := range models {
+		for _, rel := range parent.Relations {
+			if (rel.Type == "has_many" || rel.Type == "has_one") && rel.TargetTable != "" && rel.ForeignKey != "" {
+				if child, ok := models[rel.TargetTable]; ok {
+					refCol := rel.ReferenceField
+					if refCol == "" {
+						refCol = parent.PrimaryKey
+					}
+					if refCol == "" {
+						refCol = "id"
+					}
+					for i := range child.Columns {
+						if child.Columns[i].Name == rel.ForeignKey && child.Columns[i].ForeignKey == "" {
+							child.Columns[i].ForeignKey = parent.TableName + "." + refCol
+						}
+					}
+				}
 			}
 		}
 	}
@@ -69,6 +95,95 @@ func (s *Studio) discoverSchema() error {
 	s.mu.Unlock()
 
 	return nil
+}
+
+// enrichForeignKeysFromDB discovers real SQL foreign key constraints from the database
+// (SQLite, PostgreSQL, MySQL/MariaDB) so ER Diagram & FK Pickers work even in 1-line AutoDiscover mode.
+func (s *Studio) enrichForeignKeysFromDB(info *ModelInfo) {
+	fkMap := make(map[string]string)
+	dialect := strings.ToLower(s.dialectName())
+	sess := s.db.Session(&gorm.Session{NewDB: true})
+
+	switch dialect {
+	case "sqlite":
+		rows, err := sess.Raw(fmt.Sprintf("PRAGMA foreign_key_list(%s)", s.quoteIdent(info.TableName))).Rows()
+		if err == nil {
+			defer rows.Close()
+			cols, _ := rows.Columns()
+			for rows.Next() {
+				vals := make([]any, len(cols))
+				ptrs := make([]any, len(cols))
+				for i := range vals {
+					ptrs[i] = &vals[i]
+				}
+				if rows.Scan(ptrs...) == nil {
+					var tbl, from, to string
+					for i, c := range cols {
+						str := ""
+						switch v := vals[i].(type) {
+						case []byte:
+							str = string(v)
+						case string:
+							str = v
+						}
+						switch strings.ToLower(c) {
+						case "table":
+							tbl = str
+						case "from":
+							from = str
+						case "to":
+							to = str
+						}
+					}
+					if from != "" && tbl != "" {
+						if to == "" {
+							to = "id"
+						}
+						fkMap[from] = tbl + "." + to
+					}
+				}
+			}
+		}
+	case "postgres", "postgresql":
+		q := `SELECT kcu.column_name, ccu.table_name, ccu.column_name
+			  FROM information_schema.table_constraints AS tc
+			  JOIN information_schema.key_column_usage AS kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+			  JOIN information_schema.constraint_column_usage AS ccu ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+			  WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name = ?`
+		rows, err := sess.Raw(q, info.TableName).Rows()
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var from, tbl, to string
+				if rows.Scan(&from, &tbl, &to) == nil && from != "" && tbl != "" {
+					fkMap[from] = tbl + "." + to
+				}
+			}
+		}
+	case "mysql", "mariadb":
+		q := `SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+			  FROM information_schema.KEY_COLUMN_USAGE
+			  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL`
+		rows, err := sess.Raw(q, info.TableName).Rows()
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var from, tbl, to string
+				if rows.Scan(&from, &tbl, &to) == nil && from != "" && tbl != "" {
+					fkMap[from] = tbl + "." + to
+				}
+			}
+		}
+	}
+
+	if len(fkMap) == 0 {
+		return
+	}
+	for i := range info.Columns {
+		if target, ok := fkMap[info.Columns[i].Name]; ok && info.Columns[i].ForeignKey == "" {
+			info.Columns[i].ForeignKey = target
+		}
+	}
 }
 
 func (s *Studio) buildModelFromGormSchema(sch *schema.Schema) *ModelInfo {
@@ -110,7 +225,7 @@ func (s *Studio) buildModelFromGormSchema(sch *schema.Schema) *ModelInfo {
 
 	seenCols := make(map[string]bool)
 	for _, f := range sch.Fields {
-		if f.DBName == "" || seenCols[f.DBName] {
+		if f.DBName == "" || seenCols[f.DBName] || s.isColumnHidden(sch.Table, f.DBName) {
 			continue
 		}
 		seenCols[f.DBName] = true
@@ -160,6 +275,9 @@ func (s *Studio) enrichFromMigrator(info *ModelInfo) {
 	}
 	for _, ct := range colTypes {
 		name := ct.Name()
+		if s.isColumnHidden(info.TableName, name) {
+			continue
+		}
 		if idx, ok := existing[name]; ok {
 			if info.Columns[idx].RawType == "" {
 				info.Columns[idx].RawType = ct.DatabaseTypeName()
@@ -189,6 +307,9 @@ func (s *Studio) buildModelFromTable(table string) *ModelInfo {
 	colTypes, err := s.db.Migrator().ColumnTypes(table)
 	if err == nil {
 		for _, ct := range colTypes {
+			if s.isColumnHidden(table, ct.Name()) {
+				continue
+			}
 			col := columnFromMigratorType(ct)
 			if strings.EqualFold(col.Name, "deleted_at") {
 				info.HasSoftDel = true

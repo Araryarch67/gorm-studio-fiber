@@ -40,9 +40,13 @@ type testPost struct {
 
 func (testPost) TableName() string { return "posts" }
 
-func setupTestDB(t *testing.T) *gorm.DB {
+func setupTestDB(t *testing.T, suffix ...string) *gorm.DB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	name := strings.ReplaceAll(t.Name(), "/", "_")
+	if len(suffix) > 0 && suffix[0] != "" {
+		name += "_" + suffix[0]
+	}
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", name)
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
@@ -415,5 +419,136 @@ func TestProductionSecurityFeatures(t *testing.T) {
 	}
 	if len(audited) != 1 || audited[0].Action != "create" {
 		t.Fatalf("expected 1 create audit event, got %+v", audited)
+	}
+}
+
+func TestAdvancedFeaturesMultiDBPermissionsBulkExplainStructStatsLogs(t *testing.T) {
+	dbPrimary := setupTestDB(t, "primary")
+	dbAnalytics := setupTestDB(t, "analytics")
+
+	app := fiber.New()
+	gormstudio.MustMount(app, dbPrimary, gormstudio.Config{
+		DefaultDBName:  "primary",
+		Databases:      map[string]*gorm.DB{"analytics": dbAnalytics},
+		Models:         []any{&testUser{}, &testPost{}},
+		ReadOnlyTables: []string{"posts"},
+		HiddenColumns:  map[string][]string{"users": {"password_hash"}},
+	})
+
+	// 1. Multi-DB info & switching
+	resp, body := doReq(t, app, http.MethodGet, "/studio/api/info", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("info status = %d", resp.StatusCode)
+	}
+	var info gormstudio.StudioInfo
+	_ = json.Unmarshal(body, &info)
+	if len(info.Databases) != 2 || info.ActiveDB != "primary" {
+		t.Fatalf("expected 2 databases with active primary, got %+v", info)
+	}
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/info?db=analytics", nil, nil)
+	_ = json.Unmarshal(body, &info)
+	if info.ActiveDB != "analytics" {
+		t.Fatalf("expected activeDB analytics, got %s", info.ActiveDB)
+	}
+
+	// 2. Table-level ReadOnlyTables blocks write on posts, allows on users
+	resp, _ = doReq(t, app, http.MethodPost, "/studio/api/models/posts/records", map[string]any{"title": "Blocked", "user_id": 1}, nil)
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 on read-only table posts, got %d", resp.StatusCode)
+	}
+
+	// 3. HiddenColumns completely omits password_hash
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/records", nil, nil)
+	if strings.Contains(string(body), "password_hash") {
+		t.Fatalf("hidden column password_hash leaked into response")
+	}
+
+	// 4. Bulk Update
+	resp, body = doReq(t, app, http.MethodPost, "/studio/api/models/users/records/bulk-update", map[string]any{
+		"ids":  []int{1, 2},
+		"data": map[string]any{"active": false},
+	}, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"updated":2`) {
+		t.Fatalf("bulk update failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// 5. Explain SQL
+	resp, body = doReq(t, app, http.MethodPost, "/studio/api/explain", map[string]any{
+		"sql": "SELECT * FROM users WHERE age > 20",
+	}, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("explain status = %d: %s", resp.StatusCode, string(body))
+	}
+	var exp gormstudio.ExplainResponse
+	_ = json.Unmarshal(body, &exp)
+	if len(exp.Rows) == 0 {
+		t.Fatalf("expected explain rows")
+	}
+
+	// 6. Export SQL Dump & Go Seeder
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/export?format=sql", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "INSERT INTO") {
+		t.Fatalf("sql export failed: %d", resp.StatusCode)
+	}
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/export?format=go", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "db.Create(&seeds)") {
+		t.Fatalf("go seeder export failed: %d", resp.StatusCode)
+	}
+
+	// 7. Generate Go Struct
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/struct", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "type testUser struct") {
+		t.Fatalf("struct gen failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// 8. Column Quick Stats
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/column-stats?column=age", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("column-stats failed: %d %s", resp.StatusCode, string(body))
+	}
+	var colStats gormstudio.ColumnStatsResponse
+	_ = json.Unmarshal(body, &colStats)
+	if colStats.TotalRows != 3 || colStats.Avg == nil {
+		t.Fatalf("unexpected column stats: %+v", colStats)
+	}
+
+	// 9. Live Query Logger
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/logs", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("logs status = %d", resp.StatusCode)
+	}
+	var logs gormstudio.QueryLogsResponse
+	_ = json.Unmarshal(body, &logs)
+	if logs.Total == 0 {
+		t.Fatalf("expected captured GORM queries in live log")
+	}
+	resp, _ = doReq(t, app, http.MethodDelete, "/studio/api/logs", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("clear logs status = %d", resp.StatusCode)
+	}
+
+	// 10. View DDL & Truncate Table
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/ddl", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(strings.ToUpper(string(body)), "CREATE TABLE") {
+		t.Fatalf("ddl failed: %d %s", resp.StatusCode, string(body))
+	}
+	// Truncate blocked on read-only table posts
+	resp, _ = doReq(t, app, http.MethodPost, "/studio/api/models/posts/truncate", nil, nil)
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 on truncate read-only table, got %d", resp.StatusCode)
+	}
+	// Truncate succeeds on users
+	resp, _ = doReq(t, app, http.MethodPost, "/studio/api/models/users/truncate", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("truncate users failed: %d", resp.StatusCode)
+	}
+	// Empty table listRecords & columnStats return 200 cleanly
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/records", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"total":0`) {
+		t.Fatalf("empty table list failed: %d %s", resp.StatusCode, string(body))
+	}
+	resp, _ = doReq(t, app, http.MethodGet, "/studio/api/models/users/column-stats?column=age", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("empty table column-stats failed: %d", resp.StatusCode)
 	}
 }

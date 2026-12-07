@@ -2,8 +2,11 @@ package gormstudio
 
 import (
 	"errors"
+	"html"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"gorm.io/gorm"
@@ -11,13 +14,19 @@ import (
 
 // Studio is the GORM Studio instance for Fiber.
 type Studio struct {
-	db         *gorm.DB
-	cfg        Config
-	mu         sync.RWMutex
-	models     map[string]*ModelInfo
-	modelOrder []string
-	excluded   map[string]bool
-	maskedCols map[string]bool
+	db             *gorm.DB
+	dbName         string
+	cfg            Config
+	mu             sync.RWMutex
+	models         map[string]*ModelInfo
+	modelOrder     []string
+	excluded       map[string]bool
+	maskedCols     map[string]bool
+	readOnlyTables map[string]bool
+	hiddenCols     map[string]map[string]bool
+	queryLogs      *QueryLogStore
+	peers          map[string]*Studio
+	dbOrder        []string
 }
 
 // New creates a new GORM Studio instance and discovers the database schema.
@@ -32,6 +41,50 @@ func New(db *gorm.DB, cfg ...Config) (*Studio, error) {
 	}
 	c = c.withDefaults()
 
+	logStore := newQueryLogStore(200, time.Duration(c.SlowQueryThresholdMs)*time.Millisecond)
+
+	root, err := newSingleStudio(db, c.DefaultDBName, c, logStore)
+	if err != nil {
+		return nil, err
+	}
+
+	peers := map[string]*Studio{c.DefaultDBName: root}
+	dbOrder := []string{c.DefaultDBName}
+
+	if len(c.Databases) > 0 {
+		extraNames := make([]string, 0, len(c.Databases))
+		for name := range c.Databases {
+			if name == "" || name == c.DefaultDBName {
+				continue
+			}
+			extraNames = append(extraNames, name)
+		}
+		sort.Strings(extraNames)
+		for _, name := range extraNames {
+			extraDB := c.Databases[name]
+			if extraDB == nil {
+				continue
+			}
+			peerCfg := c
+			peerCfg.Models = nil // Auto-discover extra databases' own tables
+			peer, err := newSingleStudio(extraDB, name, peerCfg, logStore)
+			if err != nil {
+				return nil, err
+			}
+			peers[name] = peer
+			dbOrder = append(dbOrder, name)
+		}
+	}
+
+	for _, p := range peers {
+		p.peers = peers
+		p.dbOrder = dbOrder
+	}
+
+	return root, nil
+}
+
+func newSingleStudio(db *gorm.DB, dbName string, c Config, logStore *QueryLogStore) (*Studio, error) {
 	excluded := make(map[string]bool, len(c.ExcludeTables))
 	for _, t := range c.ExcludeTables {
 		excluded[t] = true
@@ -40,13 +93,40 @@ func New(db *gorm.DB, cfg ...Config) (*Studio, error) {
 	for _, col := range c.MaskColumns {
 		masked[strings.ToLower(strings.TrimSpace(col))] = true
 	}
+	roTables := make(map[string]bool, len(c.ReadOnlyTables))
+	for _, t := range c.ReadOnlyTables {
+		roTables[strings.ToLower(strings.TrimSpace(t))] = true
+	}
+	hidden := make(map[string]map[string]bool, len(c.HiddenColumns))
+	for tbl, cols := range c.HiddenColumns {
+		m := make(map[string]bool, len(cols))
+		for _, col := range cols {
+			m[strings.ToLower(strings.TrimSpace(col))] = true
+		}
+		hidden[strings.ToLower(strings.TrimSpace(tbl))] = m
+	}
+
+	// Attach non-intrusive live query logger wrapper if enabled
+	if *c.Enabled && *c.EnableQueryLog && db.Config != nil {
+		if _, already := db.Config.Logger.(*gormLoggerAdapter); !already {
+			db.Config.Logger = &gormLoggerAdapter{
+				inner:  db.Config.Logger,
+				store:  logStore,
+				dbName: dbName,
+			}
+		}
+	}
 
 	s := &Studio{
-		db:         db,
-		cfg:        c,
-		models:     make(map[string]*ModelInfo),
-		excluded:   excluded,
-		maskedCols: masked,
+		db:             db,
+		dbName:         dbName,
+		cfg:            c,
+		models:         make(map[string]*ModelInfo),
+		excluded:       excluded,
+		maskedCols:     masked,
+		readOnlyTables: roTables,
+		hiddenCols:     hidden,
+		queryLogs:      logStore,
 	}
 
 	if !*c.Enabled {
@@ -79,9 +159,174 @@ func MustMount(router fiber.Router, db *gorm.DB, cfg ...Config) *Studio {
 	return s
 }
 
+// ForDB returns the Studio target for the given database name (or the root Studio if empty/unknown).
+func (s *Studio) ForDB(name string) *Studio {
+	if name == "" || s.peers == nil {
+		return s
+	}
+	if p, ok := s.peers[name]; ok {
+		return p
+	}
+	return s
+}
+
+// Config returns the normalized Studio configuration.
+func (s *Studio) Config() Config {
+	return s.cfg
+}
+
 // RefreshSchema re-inspects registered models and database tables.
 func (s *Studio) RefreshSchema() error {
 	return s.discoverSchema()
+}
+
+// Info returns the StudioInfo metadata for this database target.
+func (s *Studio) Info() StudioInfo {
+	s.mu.RLock()
+	count := len(s.modelOrder)
+	s.mu.RUnlock()
+
+	return StudioInfo{
+		Title:             s.cfg.Title,
+		Version:           Version,
+		Dialect:           s.dialectName(),
+		Database:          s.databaseName(),
+		ActiveDB:          s.dbName,
+		Databases:         s.dbOrder,
+		ReadOnly:          s.cfg.ReadOnly,
+		DisableSQLConsole: s.cfg.DisableSQLConsole,
+		QueryLogEnabled:   *s.cfg.EnableQueryLog,
+		DefaultPageSize:   s.cfg.DefaultPageSize,
+		MaxPageSize:       s.cfg.MaxPageSize,
+		ModelCount:        count,
+	}
+}
+
+// Models returns all discovered models with live row counts.
+func (s *Studio) Models() []ModelInfo { return s.getModelsWithCounts() }
+
+// Schema returns schema metadata for a single table.
+func (s *Studio) Schema(table string) (*ModelInfo, error) { return s.getModel(table) }
+
+// Stats returns database-wide table/row statistics.
+func (s *Studio) Stats() DatabaseStats { return s.getDatabaseStats() }
+
+// ListRecords returns paginated, sorted, filtered records.
+func (s *Studio) ListRecords(table string, req RecordsRequest) (*RecordsResponse, error) {
+	return s.listRecords(table, req)
+}
+
+// GetRecord returns a single record by primary key.
+func (s *Studio) GetRecord(table, id string) (map[string]any, error) { return s.getRecord(table, id) }
+
+// CreateRecord inserts a new record.
+func (s *Studio) CreateRecord(table string, data map[string]any) (map[string]any, error) {
+	return s.createRecord(table, data)
+}
+
+// UpdateRecord updates an existing record by primary key.
+func (s *Studio) UpdateRecord(table, id string, data map[string]any) (map[string]any, error) {
+	return s.updateRecord(table, id, data)
+}
+
+// DeleteRecord deletes (or soft-deletes) a record by primary key.
+func (s *Studio) DeleteRecord(table, id string, force bool) error {
+	return s.deleteRecord(table, id, force)
+}
+
+// RestoreRecord restores a soft-deleted record.
+func (s *Studio) RestoreRecord(table, id string) (map[string]any, error) {
+	return s.restoreRecord(table, id)
+}
+
+// BulkDelete deletes multiple records by primary key.
+func (s *Studio) BulkDelete(table string, ids []any) (int64, error) {
+	return s.bulkDeleteRecords(table, ids)
+}
+
+// BulkUpdate updates the same columns across multiple records.
+func (s *Studio) BulkUpdate(table string, ids []any, data map[string]any) (int64, error) {
+	return s.bulkUpdateRecords(table, ids, data)
+}
+
+// ImportRecords bulk-inserts records from CSV or JSON inside a transaction.
+func (s *Studio) ImportRecords(table string, req ImportRequest) (int, error) {
+	return s.importRecords(table, req)
+}
+
+// ExportRecords exports records as csv, json, sql, or go.
+func (s *Studio) ExportRecords(table string, req RecordsRequest, format string) ([]byte, string, error) {
+	return s.exportRecords(table, req, format)
+}
+
+// ExecuteSQL runs a raw SQL query.
+func (s *Studio) ExecuteSQL(rawSQL string) (*SQLQueryResponse, error) { return s.executeSQL(rawSQL) }
+
+// ExplainSQL runs EXPLAIN on a SQL query and detects potential full table scans.
+func (s *Studio) ExplainSQL(rawSQL string) (*ExplainResponse, error) { return s.explainSQL(rawSQL) }
+
+// GenerateDDL returns the CREATE TABLE DDL statement for the given table.
+func (s *Studio) GenerateDDL(table string) (string, error) { return s.generateDDL(table) }
+
+// TruncateTable empties all rows from the given table (respects ReadOnly & ReadOnlyTables).
+func (s *Studio) TruncateTable(table string) error { return s.truncateTable(table) }
+
+// GenerateGoStruct returns a GORM Go struct definition for the given table.
+func (s *Studio) GenerateGoStruct(table string) (string, error) { return s.generateGoStruct(table) }
+
+// ColumnStats returns distribution and aggregate metrics for a single column.
+func (s *Studio) ColumnStats(table, col string) (*ColumnStatsResponse, error) {
+	return s.columnStats(table, col)
+}
+
+// QueryLogs returns captured GORM query logs.
+func (s *Studio) QueryLogs() QueryLogsResponse {
+	if s.queryLogs == nil {
+		return QueryLogsResponse{Entries: []QueryLogEntry{}}
+	}
+	return s.queryLogs.Snapshot()
+}
+
+// ClearQueryLogs clears the captured GORM query log buffer.
+func (s *Studio) ClearQueryLogs() {
+	if s.queryLogs != nil {
+		s.queryLogs.Clear()
+	}
+}
+
+// RenderIndex renders the embedded index.html with injected API & asset paths.
+func (s *Studio) RenderIndex(basePath string) (string, error) {
+	raw, err := uiFS.ReadFile("ui/index.html")
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimRight(basePath, "/")
+	content := string(raw)
+	content = strings.ReplaceAll(content, "{{TITLE}}", html.EscapeString(s.cfg.Title))
+	content = strings.ReplaceAll(content, "{{API_BASE}}", base+"/api")
+	content = strings.ReplaceAll(content, "{{ASSETS_BASE}}", base+"/assets")
+	return content, nil
+}
+
+// AssetCSS returns the embedded Studio stylesheet.
+func (s *Studio) AssetCSS() ([]byte, error) { return uiFS.ReadFile("ui/styles.css") }
+
+// AssetJS returns the embedded Studio frontend JavaScript.
+func (s *Studio) AssetJS() ([]byte, error) { return uiFS.ReadFile("ui/app.js") }
+
+func (s *Studio) isTableReadOnly(table string) bool {
+	if s.cfg.ReadOnly {
+		return true
+	}
+	return s.readOnlyTables[strings.ToLower(table)]
+}
+
+func (s *Studio) isColumnHidden(table, col string) bool {
+	m, ok := s.hiddenCols[strings.ToLower(table)]
+	if !ok {
+		return false
+	}
+	return m[strings.ToLower(col)]
 }
 
 // Register attaches all Studio UI and API endpoints to the provided Fiber router.
@@ -97,8 +342,8 @@ func (s *Studio) Register(router fiber.Router) {
 		groupPrefix = ""
 	}
 
-	// Build defense-in-depth middleware chain
-	chain := make([]fiber.Handler, 0, len(s.cfg.Middlewares)+4)
+	chain := make([]fiber.Handler, 0, len(s.cfg.Middlewares)+5)
+	chain = append(chain, recoverMiddleware())
 	if s.cfg.LocalOnly {
 		chain = append(chain, LocalOnly(s.cfg.StealthMode))
 	} else if len(s.cfg.AllowedIPs) > 0 {
@@ -113,11 +358,18 @@ func (s *Studio) Register(router fiber.Router) {
 	api := group.Group("/api")
 	api.Get("/info", s.handleInfo)
 	api.Get("/stats", s.handleStats)
+	api.Get("/logs", s.handleGetLogs)
+	api.Delete("/logs", s.handleClearLogs)
 	api.Post("/refresh", s.handleRefresh)
 	api.Get("/models", s.handleListModels)
 	api.Get("/models/:table/schema", s.handleGetSchema)
+	api.Get("/models/:table/struct", s.handleGetStruct)
+	api.Get("/models/:table/ddl", s.handleGetDDL)
+	api.Post("/models/:table/truncate", s.handleTruncateTable)
+	api.Get("/models/:table/column-stats", s.handleColumnStats)
 	api.Get("/models/:table/records", s.handleListRecords)
 	api.Post("/models/:table/records/bulk-delete", s.handleBulkDelete)
+	api.Post("/models/:table/records/bulk-update", s.handleBulkUpdate)
 	api.Post("/models/:table/records/:id/restore", s.handleRestoreRecord)
 	api.Get("/models/:table/records/:id", s.handleGetRecord)
 	api.Post("/models/:table/records", s.handleCreateRecord)
@@ -126,6 +378,7 @@ func (s *Studio) Register(router fiber.Router) {
 	api.Post("/models/:table/import", s.handleImportRecords)
 	api.Get("/models/:table/export", s.handleExportRecords)
 	api.Post("/query", s.handleExecuteSQL)
+	api.Post("/explain", s.handleExplainSQL)
 
 	// Embedded UI assets and SPA entry
 	group.Get("/assets/styles.css", s.handleCSS)

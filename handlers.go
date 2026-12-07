@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"net/url"
 	"strconv"
 	"strings"
@@ -14,27 +13,25 @@ import (
 	"gorm.io/gorm"
 )
 
+func (s *Studio) target(c *fiber.Ctx) *Studio {
+	dbName := c.Query("db")
+	if dbName == "" {
+		dbName = c.Get("X-Studio-DB")
+	}
+	return s.ForDB(dbName)
+}
+
 func (s *Studio) handleIndex(c *fiber.Ctx) error {
-	raw, err := uiFS.ReadFile("ui/index.html")
+	content, err := s.RenderIndex(c.Path())
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).SendString("failed to load studio UI")
 	}
-
-	base := strings.TrimRight(c.Path(), "/")
-	apiBase := base + "/api"
-	assetsBase := base + "/assets"
-
-	content := string(raw)
-	content = strings.ReplaceAll(content, "{{TITLE}}", html.EscapeString(s.cfg.Title))
-	content = strings.ReplaceAll(content, "{{API_BASE}}", apiBase)
-	content = strings.ReplaceAll(content, "{{ASSETS_BASE}}", assetsBase)
-
 	c.Set(fiber.HeaderContentType, fiber.MIMETextHTMLCharsetUTF8)
 	return c.SendString(content)
 }
 
 func (s *Studio) handleCSS(c *fiber.Ctx) error {
-	raw, err := uiFS.ReadFile("ui/styles.css")
+	raw, err := s.AssetCSS()
 	if err != nil {
 		return c.Status(fiber.StatusNotFound).SendString("not found")
 	}
@@ -43,7 +40,7 @@ func (s *Studio) handleCSS(c *fiber.Ctx) error {
 }
 
 func (s *Studio) handleJS(c *fiber.Ctx) error {
-	raw, err := uiFS.ReadFile("ui/app.js")
+	raw, err := s.AssetJS()
 	if err != nil {
 		return c.Status(fiber.StatusNotFound).SendString("not found")
 	}
@@ -52,59 +49,95 @@ func (s *Studio) handleJS(c *fiber.Ctx) error {
 }
 
 func (s *Studio) handleInfo(c *fiber.Ctx) error {
-	s.mu.RLock()
-	count := len(s.modelOrder)
-	s.mu.RUnlock()
-
-	return c.JSON(StudioInfo{
-		Title:             s.cfg.Title,
-		Version:           Version,
-		Dialect:           s.dialectName(),
-		Database:          s.databaseName(),
-		ReadOnly:          s.cfg.ReadOnly,
-		DisableSQLConsole: s.cfg.DisableSQLConsole,
-		DefaultPageSize:   s.cfg.DefaultPageSize,
-		MaxPageSize:       s.cfg.MaxPageSize,
-		ModelCount:        count,
-	})
+	return c.JSON(s.target(c).Info())
 }
 
 func (s *Studio) handleStats(c *fiber.Ctx) error {
-	return c.JSON(s.getDatabaseStats())
+	return c.JSON(s.target(c).Stats())
+}
+
+func (s *Studio) handleGetLogs(c *fiber.Ctx) error {
+	return c.JSON(s.QueryLogs())
+}
+
+func (s *Studio) handleClearLogs(c *fiber.Ctx) error {
+	s.ClearQueryLogs()
+	return c.JSON(fiber.Map{"cleared": true})
 }
 
 func (s *Studio) handleRefresh(c *fiber.Ctx) error {
-	if err := s.RefreshSchema(); err != nil {
+	t := s.target(c)
+	if err := t.RefreshSchema(); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(APIError{Error: err.Error()})
 	}
-	return c.JSON(fiber.Map{
-		"models": s.getModelsWithCounts(),
-	})
+	return c.JSON(fiber.Map{"models": t.Models()})
 }
 
 func (s *Studio) handleListModels(c *fiber.Ctx) error {
-	return c.JSON(fiber.Map{
-		"models": s.getModelsWithCounts(),
-	})
+	return c.JSON(fiber.Map{"models": s.target(c).Models()})
 }
 
 func (s *Studio) handleGetSchema(c *fiber.Ctx) error {
 	table := decodeParam(c.Params("table"))
-	model, err := s.getModel(table)
+	model, err := s.target(c).Schema(table)
 	if err != nil {
 		return c.Status(fiber.StatusNotFound).JSON(APIError{Error: err.Error()})
 	}
 	return c.JSON(model)
 }
 
-func (s *Studio) handleListRecords(c *fiber.Ctx) error {
+func (s *Studio) handleGetStruct(c *fiber.Ctx) error {
 	table := decodeParam(c.Params("table"))
-	req, err := parseRecordsRequest(c, s.cfg.DefaultPageSize)
+	code, err := s.target(c).GenerateGoStruct(table)
+	if err != nil {
+		return c.Status(fiber.StatusNotFound).JSON(APIError{Error: err.Error()})
+	}
+	return c.JSON(fiber.Map{"table": table, "code": code})
+}
+
+func (s *Studio) handleGetDDL(c *fiber.Ctx) error {
+	table := decodeParam(c.Params("table"))
+	ddl, err := s.target(c).GenerateDDL(table)
+	if err != nil {
+		return c.Status(fiber.StatusNotFound).JSON(APIError{Error: err.Error()})
+	}
+	return c.JSON(fiber.Map{"table": table, "ddl": ddl})
+}
+
+func (s *Studio) handleTruncateTable(c *fiber.Ctx) error {
+	t := s.target(c)
+	table := decodeParam(c.Params("table"))
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
+	if err := t.TruncateTable(table); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
+	s.emitAudit(c, "truncate", table, "all rows removed")
+	return c.JSON(fiber.Map{"truncated": true, "table": table})
+}
+
+func (s *Studio) handleColumnStats(c *fiber.Ctx) error {
+	table := decodeParam(c.Params("table"))
+	col := c.Query("column")
+	if col == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "column query param is required"})
+	}
+	stats, err := s.target(c).ColumnStats(table, col)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
 	}
+	return c.JSON(stats)
+}
 
-	resp, err := s.listRecords(table, req)
+func (s *Studio) handleListRecords(c *fiber.Ctx) error {
+	t := s.target(c)
+	table := decodeParam(c.Params("table"))
+	req, err := parseRecordsRequest(c, t.cfg.DefaultPageSize)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
+	resp, err := t.ListRecords(table, req)
 	if err != nil {
 		status := fiber.StatusBadRequest
 		if strings.Contains(err.Error(), "not found") {
@@ -118,8 +151,7 @@ func (s *Studio) handleListRecords(c *fiber.Ctx) error {
 func (s *Studio) handleGetRecord(c *fiber.Ctx) error {
 	table := decodeParam(c.Params("table"))
 	id := decodeParam(c.Params("id"))
-
-	rec, err := s.getRecord(table, id)
+	rec, err := s.target(c).GetRecord(table, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || strings.Contains(err.Error(), "not found") {
 			return c.Status(fiber.StatusNotFound).JSON(APIError{Error: err.Error()})
@@ -130,17 +162,16 @@ func (s *Studio) handleGetRecord(c *fiber.Ctx) error {
 }
 
 func (s *Studio) handleCreateRecord(c *fiber.Ctx) error {
-	if s.cfg.ReadOnly {
-		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "studio is in read-only mode"})
-	}
+	t := s.target(c)
 	table := decodeParam(c.Params("table"))
-
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
 	var payload map[string]any
 	if err := c.BodyParser(&payload); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
 	}
-
-	rec, err := s.createRecord(table, payload)
+	rec, err := t.CreateRecord(table, payload)
 	if err != nil {
 		status := fiber.StatusBadRequest
 		if strings.Contains(err.Error(), "not found") {
@@ -153,18 +184,17 @@ func (s *Studio) handleCreateRecord(c *fiber.Ctx) error {
 }
 
 func (s *Studio) handleUpdateRecord(c *fiber.Ctx) error {
-	if s.cfg.ReadOnly {
-		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "studio is in read-only mode"})
-	}
+	t := s.target(c)
 	table := decodeParam(c.Params("table"))
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
 	id := decodeParam(c.Params("id"))
-
 	var payload map[string]any
 	if err := c.BodyParser(&payload); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
 	}
-
-	rec, err := s.updateRecord(table, id, payload)
+	rec, err := t.UpdateRecord(table, id, payload)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || strings.Contains(err.Error(), "not found") {
 			return c.Status(fiber.StatusNotFound).JSON(APIError{Error: err.Error()})
@@ -176,14 +206,14 @@ func (s *Studio) handleUpdateRecord(c *fiber.Ctx) error {
 }
 
 func (s *Studio) handleDeleteRecord(c *fiber.Ctx) error {
-	if s.cfg.ReadOnly {
-		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "studio is in read-only mode"})
-	}
+	t := s.target(c)
 	table := decodeParam(c.Params("table"))
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
 	id := decodeParam(c.Params("id"))
 	force := strings.EqualFold(c.Query("force"), "true") || c.Query("force") == "1"
-
-	if err := s.deleteRecord(table, id, force); err != nil {
+	if err := t.DeleteRecord(table, id, force); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || strings.Contains(err.Error(), "not found") {
 			return c.Status(fiber.StatusNotFound).JSON(APIError{Error: err.Error()})
 		}
@@ -194,74 +224,94 @@ func (s *Studio) handleDeleteRecord(c *fiber.Ctx) error {
 }
 
 func (s *Studio) handleRestoreRecord(c *fiber.Ctx) error {
-	if s.cfg.ReadOnly {
-		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "studio is in read-only mode"})
-	}
+	t := s.target(c)
 	table := decodeParam(c.Params("table"))
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
 	id := decodeParam(c.Params("id"))
-
-	rec, err := s.restoreRecord(table, id)
+	rec, err := t.RestoreRecord(table, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || strings.Contains(err.Error(), "not found") {
 			return c.Status(fiber.StatusNotFound).JSON(APIError{Error: err.Error()})
 		}
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
 	}
+	s.emitAudit(c, "restore", table, "id="+id)
 	return c.JSON(rec)
 }
 
-func (s *Studio) handleImportRecords(c *fiber.Ctx) error {
-	if s.cfg.ReadOnly {
-		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "studio is in read-only mode"})
-	}
-	table := decodeParam(c.Params("table"))
-
-	var req ImportRequest
-	if err := c.BodyParser(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
-	}
-
-	inserted, err := s.importRecords(table, req)
-	if err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
-	}
-	return c.Status(fiber.StatusCreated).JSON(ImportResponse{Inserted: inserted})
-}
-
 func (s *Studio) handleBulkDelete(c *fiber.Ctx) error {
-	if s.cfg.ReadOnly {
-		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "studio is in read-only mode"})
-	}
+	t := s.target(c)
 	table := decodeParam(c.Params("table"))
-
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
 	var req BulkDeleteRequest
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
 	}
-
-	deleted, err := s.bulkDeleteRecords(table, req.IDs)
+	deleted, err := t.BulkDelete(table, req.IDs)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
 	}
+	s.emitAudit(c, "bulk_delete", table, fmt.Sprintf("count=%d", deleted))
 	return c.JSON(fiber.Map{"deleted": deleted})
 }
 
-func (s *Studio) handleExportRecords(c *fiber.Ctx) error {
+func (s *Studio) handleBulkUpdate(c *fiber.Ctx) error {
+	t := s.target(c)
 	table := decodeParam(c.Params("table"))
-	format := c.Query("format", "csv")
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
+	var req BulkUpdateRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
+	}
+	updated, err := t.BulkUpdate(table, req.IDs, req.Data)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
+	s.emitAudit(c, "bulk_update", table, fmt.Sprintf("count=%d", updated))
+	return c.JSON(fiber.Map{"updated": updated})
+}
+
+func (s *Studio) handleImportRecords(c *fiber.Ctx) error {
+	t := s.target(c)
+	table := decodeParam(c.Params("table"))
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
+	var req ImportRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
+	}
+	inserted, err := t.ImportRecords(table, req)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
+	s.emitAudit(c, "import", table, fmt.Sprintf("inserted=%d", inserted))
+	return c.Status(fiber.StatusCreated).JSON(ImportResponse{Inserted: inserted})
+}
+
+func (s *Studio) handleExportRecords(c *fiber.Ctx) error {
+	t := s.target(c)
+	table := decodeParam(c.Params("table"))
+	format := strings.ToLower(c.Query("format", "csv"))
 	req, err := parseRecordsRequest(c, 10000)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
 	}
-
-	data, contentType, err := s.exportRecords(table, req, format)
+	data, contentType, err := t.ExportRecords(table, req, format)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
 	}
 
 	ext := "csv"
-	if strings.EqualFold(format, "json") {
-		ext = "json"
+	switch format {
+	case "json", "sql", "go":
+		ext = format
 	}
 	c.Set(fiber.HeaderContentType, contentType)
 	c.Set(fiber.HeaderContentDisposition, fmt.Sprintf(`attachment; filename="%s.%s"`, table, ext))
@@ -269,16 +319,15 @@ func (s *Studio) handleExportRecords(c *fiber.Ctx) error {
 }
 
 func (s *Studio) handleExecuteSQL(c *fiber.Ctx) error {
-	if s.cfg.DisableSQLConsole {
+	t := s.target(c)
+	if t.cfg.DisableSQLConsole {
 		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "SQL console is disabled"})
 	}
-
 	var req SQLQueryRequest
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
 	}
-
-	resp, err := s.executeSQL(req.SQL)
+	resp, err := t.ExecuteSQL(req.SQL)
 	if err != nil {
 		status := fiber.StatusBadRequest
 		if strings.Contains(err.Error(), "read-only") {
@@ -287,6 +336,22 @@ func (s *Studio) handleExecuteSQL(c *fiber.Ctx) error {
 		return c.Status(status).JSON(APIError{Error: err.Error()})
 	}
 	s.emitAudit(c, "sql", "", req.SQL)
+	return c.JSON(resp)
+}
+
+func (s *Studio) handleExplainSQL(c *fiber.Ctx) error {
+	t := s.target(c)
+	if t.cfg.DisableSQLConsole {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "SQL console is disabled"})
+	}
+	var req SQLQueryRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: "invalid JSON body: " + err.Error()})
+	}
+	resp, err := t.ExplainSQL(req.SQL)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
 	return c.JSON(resp)
 }
 

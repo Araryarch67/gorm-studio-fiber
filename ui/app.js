@@ -3,10 +3,13 @@
 
   const state = {
     info: null,
+    activeDB: '',
     models: [],
     currentTable: null,
     currentModel: null,
     activeTab: 'data',
+    compact: false,
+    queryAutoTimer: null,
     records: [],
     total: 0,
     page: 1,
@@ -29,11 +32,24 @@
 
   const $ = (id) => document.getElementById(id);
 
+  let recordsAbortController = null;
+
   async function api(path, options = {}) {
-    const res = await fetch(cfg.apiBase + path, {
-      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-      ...options,
-    });
+    const headers = { ...(options.headers || {}) };
+    if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    if (state.activeDB) headers['X-Studio-DB'] = state.activeDB;
+
+    let res;
+    try {
+      res = await fetch(cfg.apiBase + path, {
+        ...options,
+        headers,
+      });
+    } catch (netErr) {
+      if (netErr && netErr.name === 'AbortError') throw netErr;
+      throw new Error('Cannot reach Fiber server — verify your app is running');
+    }
+
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { error: text }; }
@@ -528,11 +544,19 @@
     try {
       const [info, modelsResp] = await Promise.all([api('/info'), api('/models')]);
       state.info = info;
+      state.activeDB = info.activeDB || '';
       state.pageSize = info.defaultPageSize || 25;
       $('pageSizeSelect').value = String(state.pageSize);
       $('brandTitle').textContent = info.title || 'GORM Studio';
       $('dialectBadge').textContent = info.database ? `${info.dialect} · ${info.database}` : info.dialect;
       $('versionLabel').textContent = `v${info.version}`;
+
+      // Multi-DB Switcher
+      if (info.databases && info.databases.length > 1) {
+        const sw = $('dbSwitcher');
+        sw.innerHTML = info.databases.map((d) => `<option value="${escapeHtml(d)}" ${d === info.activeDB ? 'selected' : ''}>DB: ${escapeHtml(d)}</option>`).join('');
+        sw.classList.remove('hidden');
+      }
 
       if (info.readOnly) {
         $('readOnlyBadge').classList.remove('hidden');
@@ -540,6 +564,7 @@
         $('btnImportModal').classList.add('hidden');
       }
       if (info.disableSQLConsole) $('tabSQL').classList.add('hidden');
+      if (!info.queryLogEnabled) $('tabQueries').classList.add('hidden');
 
       state.models = modelsResp.models || [];
       renderSidebar();
@@ -619,15 +644,95 @@
       loadRecords();
     });
 
+    // Multi-DB switcher
+    $('dbSwitcher').addEventListener('change', async (e) => {
+      state.activeDB = e.target.value;
+      try {
+        const [info, modelsResp] = await Promise.all([api('/info'), api('/models')]);
+        state.info = info;
+        $('dialectBadge').textContent = info.database ? `${info.dialect} · ${info.database}` : info.dialect;
+        state.models = modelsResp.models || [];
+        state.erdPositions = {};
+        renderSidebar();
+        if (state.models.length > 0) await selectModel(state.models[0].tableName);
+        if (state.activeTab === 'overview') loadOverview();
+        toast(`Switched database`, { description: state.activeDB });
+      } catch (err) {
+        toast('Switch failed', { type: 'error', description: err.message });
+      }
+    });
+
+    // Density toggle
+    $('btnDensityToggle').addEventListener('click', () => {
+      state.compact = !state.compact;
+      $('dataTable').classList.toggle('compact', state.compact);
+      $('btnDensityToggle').textContent = state.compact ? 'Comfortable' : 'Compact';
+    });
+
+    // Saved Views dropdown
+    $('btnViewsMenu').addEventListener('click', (e) => {
+      e.stopPropagation();
+      $('columnsDropdown').classList.add('hidden');
+      $('exportDropdown').classList.add('hidden');
+      renderViewsDropdown();
+      $('viewsDropdown').classList.toggle('hidden');
+    });
+    $('viewsDropdown').addEventListener('click', (e) => e.stopPropagation());
+
+    // Bulk Edit modal
+    $('btnBulkEdit').addEventListener('click', openBulkEditModal);
+    $('btnCloseBulkEdit').addEventListener('click', () => $('bulkEditBackdrop').classList.add('hidden'));
+    $('btnCancelBulkEdit').addEventListener('click', () => $('bulkEditBackdrop').classList.add('hidden'));
+    $('bulkEditNull').addEventListener('change', (e) => { $('bulkEditVal').disabled = e.target.checked; });
+    $('btnApplyBulkEdit').addEventListener('click', applyBulkEdit);
+
+    // Schema Go Struct, DDL & Truncate
+    $('btnCopyGoStruct').addEventListener('click', openGoStructModal);
+    $('btnViewDDL').addEventListener('click', openDDLModal);
+    $('btnTruncateTable').addEventListener('click', truncateCurrentTable);
+
+    // ERD Export SVG
+    $('btnERDExportSVG').addEventListener('click', exportERDSVG);
+
+    // SQL Format & Save Snippet
+    $('btnSQLFormat').addEventListener('click', formatSQLInput);
+    $('btnSQLSave').addEventListener('click', saveSQLSnippet);
+
+    // Keyboard Shortcuts Modal
+    $('btnShortcuts').addEventListener('click', () => $('shortcutsBackdrop').classList.remove('hidden'));
+    $('btnCloseShortcuts').addEventListener('click', () => $('shortcutsBackdrop').classList.add('hidden'));
+    $('shortcutsBackdrop').addEventListener('click', (e) => {
+      if (e.target === $('shortcutsBackdrop')) $('shortcutsBackdrop').classList.add('hidden');
+    });
+
+    // Explain SQL
+    $('btnExplainSQL').addEventListener('click', explainSQL);
+
+    // Query Logger controls
+    $('btnRefreshLogs').addEventListener('click', loadQueryLogs);
+    $('btnClearLogs').addEventListener('click', async () => {
+      await api('/logs', { method: 'DELETE' });
+      loadQueryLogs();
+      toast('Query log cleared');
+    });
+    $('queryLogFilter').addEventListener('change', loadQueryLogs);
+    $('queryLogSearch').addEventListener('input', loadQueryLogs);
+    $('queryAutoRefresh').addEventListener('change', (e) => {
+      clearInterval(state.queryAutoTimer);
+      if (e.target.checked) state.queryAutoTimer = setInterval(loadQueryLogs, 2000);
+    });
+
     // Dropdowns & Popover outside click
     $('btnColumnsMenu').addEventListener('click', (e) => {
       e.stopPropagation();
       $('exportDropdown').classList.add('hidden');
+      $('viewsDropdown').classList.add('hidden');
       $('columnsDropdown').classList.toggle('hidden');
     });
     $('btnExportMenu').addEventListener('click', (e) => {
       e.stopPropagation();
       $('columnsDropdown').classList.add('hidden');
+      $('viewsDropdown').classList.add('hidden');
       $('exportDropdown').classList.toggle('hidden');
     });
     $('exportDropdown').querySelectorAll('[data-export]').forEach((btn) => {
@@ -640,8 +745,9 @@
     document.addEventListener('click', (e) => {
       $('columnsDropdown').classList.add('hidden');
       $('exportDropdown').classList.add('hidden');
+      $('viewsDropdown').classList.add('hidden');
       const pop = $('cellPopover');
-      if (!pop.classList.contains('hidden') && !pop.contains(e.target) && !e.target.closest('.date-picker-trigger')) {
+      if (!pop.classList.contains('hidden') && !pop.contains(e.target) && !e.target.closest('.date-picker-trigger') && !e.target.closest('.th-stats-btn')) {
         closePopover();
       }
     });
@@ -704,7 +810,181 @@
       renderERD();
     });
 
-    // SQL Console
+    // =========================================================================
+  // Context-Aware SQL Autocomplete Engine (Tables, Columns, Dot-Completion, Keywords)
+  // =========================================================================
+  const SQL_KEYWORDS = [
+    'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'IS NULL', 'IS NOT NULL',
+    'ORDER BY', 'GROUP BY', 'HAVING', 'LIMIT', 'OFFSET', 'ASC', 'DESC', 'DISTINCT',
+    'INNER JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'ON', 'AS', 'LIKE', 'ILIKE', 'BETWEEN',
+    'INSERT INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE FROM', 'CASE WHEN', 'THEN', 'ELSE', 'END', 'UNION',
+  ];
+  const SQL_FUNCS = [
+    'COUNT(*)', 'COUNT()', 'SUM()', 'AVG()', 'MIN()', 'MAX()', 'COALESCE()', 'LOWER()', 'UPPER()', 'NOW()',
+  ];
+  let acItems = [];
+  let acIndex = 0;
+
+  function hideSQLAutocomplete() {
+    $('sqlAutocomplete').classList.add('hidden');
+    acItems = [];
+    acIndex = 0;
+  }
+
+  function updateSQLAutocomplete(forceShow = false) {
+    const ta = $('sqlInput');
+    const pos = ta.selectionStart;
+    const before = ta.value.slice(0, pos);
+    const fullSQL = ta.value;
+
+    // Detect token being typed (supports "table.col" dot notation)
+    const tokenMatch = before.match(/([a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z0-9_]*)$/);
+    const prefixTable = tokenMatch && tokenMatch[1] ? tokenMatch[1].slice(0, -1) : '';
+    const partial = tokenMatch ? tokenMatch[2] : '';
+
+    if (!forceShow && !prefixTable && partial.length < 1) {
+      hideSQLAutocomplete();
+      return;
+    }
+
+    const low = partial.toLowerCase();
+    const candidates = [];
+    const seen = new Set();
+    const pushItem = (label, insert, kind, meta = '') => {
+      const k = `${kind}:${label}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      candidates.push({ label, insert, kind, meta });
+    };
+
+    // Case 1: Dot completion ("users." -> columns of users)
+    if (prefixTable) {
+      const m = state.models.find((x) => x.tableName.toLowerCase() === prefixTable.toLowerCase());
+      if (m) {
+        m.columns.forEach((c) => {
+          if (!low || c.name.toLowerCase().includes(low)) {
+            pushItem(c.name, c.name, 'column', c.dataType);
+          }
+        });
+      }
+    } else {
+      // Check clause right before current word
+      const beforeWord = before.slice(0, before.length - partial.length).trimEnd();
+      const expectTable = /\b(FROM|JOIN|INTO|UPDATE|TABLE)\s*$/i.test(beforeWord);
+
+      // Tables mentioned anywhere in the query get prioritized columns
+      const referencedTables = new Set();
+      state.models.forEach((m) => {
+        if (new RegExp(`\\b${m.tableName}\\b`, 'i').test(fullSQL)) referencedTables.add(m.tableName);
+      });
+
+      if (expectTable) {
+        state.models.forEach((m) => {
+          if (!low || m.tableName.toLowerCase().includes(low)) {
+            pushItem(m.tableName, m.tableName, 'table', `${m.rowCount} rows`);
+          }
+        });
+      } else {
+        // Columns from referenced tables first, then all tables
+        state.models.forEach((m) => {
+          if (referencedTables.size === 0 || referencedTables.has(m.tableName)) {
+            m.columns.forEach((c) => {
+              if (!low || c.name.toLowerCase().includes(low)) {
+                pushItem(c.name, c.name, 'column', `${m.tableName}.${c.dataType}`);
+              }
+            });
+          }
+        });
+        state.models.forEach((m) => {
+          if (!low || m.tableName.toLowerCase().includes(low)) {
+            pushItem(m.tableName, m.tableName, 'table', `${m.rowCount} rows`);
+          }
+        });
+        SQL_FUNCS.forEach((fn) => {
+          if (!low || fn.toLowerCase().includes(low)) pushItem(fn, fn, 'func', 'fn');
+        });
+        SQL_KEYWORDS.forEach((kw) => {
+          if (!low || kw.toLowerCase().startsWith(low)) pushItem(kw, kw + ' ', 'keyword', 'sql');
+        });
+      }
+    }
+
+    acItems = candidates.slice(0, 14);
+    acIndex = 0;
+    if (acItems.length === 0) {
+      hideSQLAutocomplete();
+      return;
+    }
+    renderSQLAutocomplete();
+  }
+
+  function renderSQLAutocomplete() {
+    const box = $('sqlAutocomplete');
+    box.innerHTML = '';
+    acItems.forEach((it, idx) => {
+      const row = document.createElement('div');
+      row.className = `sql-ac-item ${idx === acIndex ? 'active' : ''}`;
+      row.innerHTML = `
+        <span>${escapeHtml(it.label)} <span class="muted" style="font-size:10.5px;">${escapeHtml(it.meta)}</span></span>
+        <span class="sql-ac-kind ${it.kind}">${it.kind}</span>
+      `;
+      row.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        applySQLCompletion(it);
+      });
+      box.appendChild(row);
+    });
+    box.classList.remove('hidden');
+  }
+
+  function applySQLCompletion(item) {
+    const ta = $('sqlInput');
+    const pos = ta.selectionStart;
+    const before = ta.value.slice(0, pos);
+    const after = ta.value.slice(pos);
+    const partialMatch = before.match(/[a-zA-Z0-9_]*$/);
+    const partialLen = partialMatch ? partialMatch[0].length : 0;
+    const newBefore = before.slice(0, before.length - partialLen) + item.insert;
+    ta.value = newBefore + after;
+    const cursorPos = item.insert.endsWith('()') ? newBefore.length - 1 : newBefore.length;
+    ta.setSelectionRange(cursorPos, cursorPos);
+    ta.focus();
+    hideSQLAutocomplete();
+  }
+
+  function handleSQLKeydown(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      hideSQLAutocomplete();
+      runSQL();
+      return;
+    }
+    if (e.ctrlKey && e.code === 'Space') {
+      e.preventDefault();
+      updateSQLAutocomplete(true);
+      return;
+    }
+    const visible = !$('sqlAutocomplete').classList.contains('hidden') && acItems.length > 0;
+    if (!visible) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      acIndex = (acIndex + 1) % acItems.length;
+      renderSQLAutocomplete();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      acIndex = (acIndex - 1 + acItems.length) % acItems.length;
+      renderSQLAutocomplete();
+    } else if (e.key === 'Tab' || e.key === 'Enter') {
+      e.preventDefault();
+      applySQLCompletion(acItems[acIndex]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      hideSQLAutocomplete();
+    }
+  }
+
+  // SQL Console
     $('btnRunSQL').addEventListener('click', runSQL);
     $('btnSQLTemplate').addEventListener('click', () => {
       const tbl = state.currentTable || (state.models[0] && state.models[0].tableName) || 'users';
@@ -718,9 +998,9 @@
     });
     $('btnSQLExportCSV').addEventListener('click', () => exportSQLResult('csv'));
     $('btnSQLExportJSON').addEventListener('click', () => exportSQLResult('json'));
-    $('sqlInput').addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runSQL(); }
-    });
+    $('sqlInput').addEventListener('keydown', handleSQLKeydown);
+    $('sqlInput').addEventListener('input', () => updateSQLAutocomplete(false));
+    $('sqlInput').addEventListener('blur', () => setTimeout(hideSQLAutocomplete, 140));
 
     // Command Palette
     $('btnCmdPalette').addEventListener('click', openCmdPalette);
@@ -730,10 +1010,14 @@
     $('cmdInput').addEventListener('input', renderCmdList);
 
     document.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName || '').toLowerCase();
+      const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if ($('cmdBackdrop').classList.contains('hidden')) openCmdPalette();
         else closeCmdPalette();
+        return;
       }
       if (e.key === 'Escape') {
         closePopover();
@@ -741,6 +1025,31 @@
         closeImportModal();
         closeCmdPalette();
         $('jsonModalBackdrop').classList.add('hidden');
+        $('bulkEditBackdrop').classList.add('hidden');
+        $('shortcutsBackdrop').classList.add('hidden');
+        return;
+      }
+      if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        $('shortcutsBackdrop').classList.toggle('hidden');
+      } else if (e.key === '/') {
+        e.preventDefault();
+        if (state.activeTab !== 'data') switchTab('data');
+        $('recordSearch').focus();
+      } else if (e.key === 'r') {
+        if (state.activeTab === 'data') loadRecords();
+        else if (state.activeTab === 'queries') loadQueryLogs();
+        else if (state.activeTab === 'overview') loadOverview();
+      } else if (e.key === 'n') {
+        if (state.activeTab === 'data' && state.currentModel && !state.currentModel.readOnly && !(state.info && state.info.readOnly)) {
+          e.preventDefault();
+          openDrawer('create', null);
+        }
+      } else if (['1', '2', '3', '4', '5', '6'].includes(e.key)) {
+        const tabs = ['overview', 'data', 'schema', 'erd', 'sql', 'queries'];
+        switchTab(tabs[parseInt(e.key, 10) - 1]);
       }
     });
   }
@@ -749,12 +1058,16 @@
     closePopover();
     state.activeTab = tab;
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    $('viewOverview').classList.toggle('hidden', tab !== 'overview');
     $('viewData').classList.toggle('hidden', tab !== 'data');
     $('viewSchema').classList.toggle('hidden', tab !== 'schema');
     $('viewERD').classList.toggle('hidden', tab !== 'erd');
     $('viewSQL').classList.toggle('hidden', tab !== 'sql');
+    $('viewQueries').classList.toggle('hidden', tab !== 'queries');
+    if (tab === 'overview') loadOverview();
     if (tab === 'schema') renderSchemaView();
     if (tab === 'erd') renderERD();
+    if (tab === 'queries') loadQueryLogs();
   }
 
   function renderSidebar() {
@@ -808,14 +1121,17 @@
 
     $('emptyState').classList.add('hidden');
     $('currentModelName').textContent = model.name;
-    $('currentTableName').textContent = model.tableName;
+    $('currentTableName').textContent = model.readOnly ? `${model.tableName} · read-only` : model.tableName;
+    $('btnAddRecord').classList.toggle('hidden', model.readOnly);
+    $('btnImportModal').classList.toggle('hidden', model.readOnly);
+    $('btnTruncateTable').classList.toggle('hidden', model.readOnly);
 
     renderSidebar();
     renderColumnsDropdown();
     renderSchemaView();
     updateBulkDeleteUI();
 
-    if (state.activeTab === 'sql' || state.activeTab === 'erd') switchTab('data');
+    if (state.activeTab !== 'data' && state.activeTab !== 'schema') switchTab('data');
     await loadRecords();
   }
 
@@ -903,9 +1219,16 @@
 
   async function loadRecords() {
     if (!state.currentTable) return;
+    if (recordsAbortController) recordsAbortController.abort();
+    recordsAbortController = new AbortController();
+    const tableAtRequest = state.currentTable;
+
     try {
       const qs = buildRecordsQueryString();
-      const resp = await api(`/models/${encodeURIComponent(state.currentTable)}/records?${qs}`);
+      const resp = await api(`/models/${encodeURIComponent(tableAtRequest)}/records?${qs}`, {
+        signal: recordsAbortController.signal,
+      });
+      if (tableAtRequest !== state.currentTable) return;
       state.records = resp.records || [];
       state.total = resp.total || 0;
       state.page = resp.page || 1;
@@ -920,6 +1243,7 @@
         renderSidebar();
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       toast('Failed to load records', { type: 'error', description: err.message });
     }
   }
@@ -935,20 +1259,20 @@
     if (!model) return;
 
     const cols = visibleColumns();
-    const readOnly = state.info && state.info.readOnly;
+    const readOnly = (state.info && state.info.readOnly) || model.readOnly;
     const hasPK = !!model.primaryKey;
 
     const tr = document.createElement('tr');
     if (!readOnly && hasPK) {
       const thCb = document.createElement('th');
-      thCb.className = 'col-checkbox';
+      thCb.className = 'col-checkbox sticky-col-0';
       thCb.innerHTML = `<input type="checkbox" id="selectAllRows" />`;
       tr.appendChild(thCb);
     }
 
     cols.forEach((col) => {
       const th = document.createElement('th');
-      th.className = 'sortable';
+      th.className = `sortable ${col.primaryKey && !readOnly ? 'sticky-pk' : ''}`;
       const arrow = state.sortBy === col.name ? (state.sortDir === 'asc' ? ' ↑' : ' ↓') : '';
       th.innerHTML = `
         <div class="th-inner">
@@ -956,8 +1280,27 @@
           ${col.foreignKey ? `<span class="fk-tag" title="FK → ${escapeHtml(col.foreignKey)}">FK</span>` : ''}
           <span>${escapeHtml(col.name)}${arrow}</span>
           <span class="col-type-tag">${escapeHtml(col.dataType)}</span>
+          <button type="button" class="th-stats-btn" title="Column stats (Σ)">Σ</button>
         </div>
+        <span class="th-resize"></span>
       `;
+      th.querySelector('.th-stats-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        openColumnStatsPopover(th, col);
+      });
+      // Column resize drag
+      th.querySelector('.th-resize').addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        const startX = e.clientX;
+        const startW = th.offsetWidth;
+        const onMove = (ev) => { th.style.minWidth = Math.max(80, startW + (ev.clientX - startX)) + 'px'; };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
       th.addEventListener('click', () => {
         if (state.sortBy === col.name) state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
         else { state.sortBy = col.name; state.sortDir = 'asc'; }
@@ -1010,7 +1353,7 @@
 
       if (!readOnly && hasPK) {
         const tdCb = document.createElement('td');
-        tdCb.className = 'col-checkbox';
+        tdCb.className = 'col-checkbox sticky-col-0';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.checked = state.selectedIds.has(pkVal);
@@ -1026,6 +1369,7 @@
 
       cols.forEach((col) => {
         const td = document.createElement('td');
+        if (col.primaryKey && !readOnly) td.classList.add('sticky-pk');
         const canEdit = !readOnly && hasPK && !col.primaryKey;
         if (canEdit) td.classList.add('editable-cell');
 
@@ -1104,16 +1448,17 @@
     const val = rec[col.name];
     td.innerHTML = '';
 
-    if (col.dataType === 'bool' && val !== null && val !== undefined) {
+    if (col.dataType === 'bool') {
+      const isNull = val === null || val === undefined;
       const truthy = val === true || val === 1 || val === 'true' || val === '1';
       const sw = document.createElement('span');
       sw.className = `bool-switch ${truthy ? 'on' : ''}`;
       sw.title = canEdit ? 'Click to toggle' : '';
-      sw.innerHTML = `<span class="bool-track"><span class="bool-thumb"></span></span><span>${truthy ? 'true' : 'false'}</span>`;
+      sw.innerHTML = `<span class="bool-track"><span class="bool-thumb"></span></span><span>${isNull ? 'null' : (truthy ? 'true' : 'false')}</span>`;
       if (canEdit) {
         sw.addEventListener('click', (e) => {
           e.stopPropagation();
-          saveCellUpdate(rec, col, !truthy, () => renderCellContent(td, rec, col, canEdit));
+          saveCellUpdate(rec, col, isNull ? true : !truthy, () => renderCellContent(td, rec, col, canEdit));
         });
       }
       td.appendChild(sw);
@@ -1183,7 +1528,9 @@
   function updateBulkDeleteUI() {
     const count = state.selectedIds.size;
     $('selectedCount').textContent = String(count);
+    $('selectedCountEdit').textContent = String(count);
     $('btnBulkDelete').classList.toggle('hidden', count === 0);
+    $('btnBulkEdit').classList.toggle('hidden', count === 0);
   }
 
   async function deleteSingleRecord(pkVal, force = false) {
@@ -1232,7 +1579,381 @@
   function exportCurrentTable(format) {
     if (!state.currentTable) return;
     const qs = buildRecordsQueryString();
-    window.open(`${cfg.apiBase}/models/${encodeURIComponent(state.currentTable)}/export?format=${format}&${qs}`, '_blank');
+    const dbParam = state.activeDB ? `&db=${encodeURIComponent(state.activeDB)}` : '';
+    window.open(`${cfg.apiBase}/models/${encodeURIComponent(state.currentTable)}/export?format=${format}&${qs}${dbParam}`, '_blank');
+  }
+
+  // =========================================================================
+  // Overview, Saved Views, Bulk Edit, Column Stats, Go Struct, Explain & Logs
+  // =========================================================================
+  async function loadOverview() {
+    try {
+      const [stats, logs] = await Promise.all([api('/stats'), api('/logs')]);
+      $('overviewSubtitle').textContent = `${stats.dialect}${stats.database ? ' · ' + stats.database : ''} · Active DB: ${state.activeDB || 'default'}`;
+
+      $('overviewCards').innerHTML = `
+        <div class="stat-card"><div class="stat-card-label">Tables</div><div class="stat-card-value">${stats.totalTables}</div><div class="stat-card-sub">${stats.totalColumns} total columns</div></div>
+        <div class="stat-card"><div class="stat-card-label">Total Rows</div><div class="stat-card-value">${stats.totalRows.toLocaleString()}</div><div class="stat-card-sub">Across all tables</div></div>
+        <div class="stat-card"><div class="stat-card-label">Captured Queries</div><div class="stat-card-value">${logs.total}</div><div class="stat-card-sub">Avg ${logs.avgDurationMs.toFixed(1)} ms</div></div>
+        <div class="stat-card"><div class="stat-card-label">Slow Queries</div><div class="stat-card-value" style="color:${logs.slowCount > 0 ? 'var(--warning)' : 'var(--accent)'}">${logs.slowCount}</div><div class="stat-card-sub">Threshold &gt; ${logs.slowThresholdMs} ms</div></div>
+      `;
+
+      const sorted = [...(stats.tables || [])].sort((a, b) => b.rowCount - a.rowCount);
+      const maxRows = Math.max(1, ...sorted.map((t) => t.rowCount));
+      const bars = $('overviewTableBars');
+      bars.innerHTML = '';
+      sorted.forEach((t) => {
+        const pct = Math.max(2, Math.round((t.rowCount / maxRows) * 100));
+        const row = document.createElement('div');
+        row.className = 'overview-bar-row';
+        row.innerHTML = `
+          <span class="overview-bar-name">${escapeHtml(t.name)} <span class="muted" style="font-size:11px;">(${escapeHtml(t.tableName)})</span></span>
+          <div class="overview-bar-track"><div class="overview-bar-fill" style="width:${pct}%"></div></div>
+          <span class="overview-bar-meta">${t.rowCount.toLocaleString()} rows · ${t.columns} cols</span>
+        `;
+        row.addEventListener('click', () => { selectModel(t.tableName); switchTab('data'); });
+        bars.appendChild(row);
+      });
+    } catch (err) {
+      toast('Failed to load overview', { type: 'error', description: err.message });
+    }
+  }
+
+  // Saved Views (per table in localStorage)
+  function viewsKey() { return `gorm-studio-views:${state.activeDB || 'default'}:${state.currentTable}`; }
+  function getSavedViews() {
+    try { return JSON.parse(localStorage.getItem(viewsKey()) || '[]'); } catch (_) { return []; }
+  }
+  function saveCurrentView() {
+    const name = prompt('Name this view (e.g. "Active Admins"):');
+    if (!name || !name.trim()) return;
+    const views = getSavedViews().filter((v) => v.name !== name.trim());
+    views.push({
+      name: name.trim(),
+      search: state.search,
+      filters: state.filters,
+      sortBy: state.sortBy,
+      sortDir: state.sortDir,
+      softDelete: state.softDelete,
+      hiddenColumns: Array.from(state.hiddenColumns),
+    });
+    localStorage.setItem(viewsKey(), JSON.stringify(views));
+    toast('View saved', { description: name.trim() });
+  }
+  function renderViewsDropdown() {
+    const menu = $('viewsDropdown');
+    menu.innerHTML = '';
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'dropdown-item';
+    saveBtn.innerHTML = '<strong>+ Save current view</strong>';
+    saveBtn.addEventListener('click', () => { $('viewsDropdown').classList.add('hidden'); saveCurrentView(); });
+    menu.appendChild(saveBtn);
+
+    const views = getSavedViews();
+    if (views.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.cssText = 'padding:6px 9px;font-size:11px;';
+      empty.textContent = 'No saved views yet';
+      menu.appendChild(empty);
+      return;
+    }
+    views.forEach((v) => {
+      const row = document.createElement('div');
+      row.className = 'dropdown-item';
+      row.style.justifyContent = 'space-between';
+      row.innerHTML = `<span>${escapeHtml(v.name)}</span><span class="toast-close" title="Delete view">&times;</span>`;
+      row.addEventListener('click', () => {
+        state.search = v.search || '';
+        state.filters = v.filters || [];
+        state.sortBy = v.sortBy || '';
+        state.sortDir = v.sortDir || 'asc';
+        state.softDelete = v.softDelete || 'all';
+        state.hiddenColumns = new Set(v.hiddenColumns || []);
+        $('recordSearch').value = state.search;
+        $('softDeleteSelect').value = state.softDelete;
+        $('filterRows').innerHTML = '';
+        state.filters.forEach((f) => addFilterRow(f));
+        updateFilterBadge();
+        renderColumnsDropdown();
+        $('viewsDropdown').classList.add('hidden');
+        state.page = 1;
+        loadRecords();
+        toast('Applied view', { description: v.name });
+      });
+      row.querySelector('.toast-close').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const next = getSavedViews().filter((x) => x.name !== v.name);
+        localStorage.setItem(viewsKey(), JSON.stringify(next));
+        renderViewsDropdown();
+      });
+      menu.appendChild(row);
+    });
+  }
+
+  // Bulk Edit
+  function openBulkEditModal() {
+    if (!state.currentModel) return;
+    $('bulkEditTitle').textContent = `Bulk Edit ${state.selectedIds.size} ${state.currentModel.name}(s)`;
+    const sel = $('bulkEditCol');
+    sel.innerHTML = state.currentModel.columns
+      .filter((c) => !c.primaryKey)
+      .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)} (${escapeHtml(c.dataType)})</option>`)
+      .join('');
+    $('bulkEditNull').checked = false;
+    $('bulkEditVal').disabled = false;
+    $('bulkEditVal').value = '';
+    $('bulkEditBackdrop').classList.remove('hidden');
+  }
+  async function applyBulkEdit() {
+    const col = $('bulkEditCol').value;
+    const isNull = $('bulkEditNull').checked;
+    const val = isNull ? null : $('bulkEditVal').value;
+    try {
+      const res = await api(`/models/${encodeURIComponent(state.currentTable)}/records/bulk-update`, {
+        method: 'POST',
+        body: JSON.stringify({ ids: Array.from(state.selectedIds), data: { [col]: val } }),
+      });
+      $('bulkEditBackdrop').classList.add('hidden');
+      toast(`Updated ${res.updated} record(s)`, { description: `${col} = ${val === null ? 'NULL' : val}` });
+      await loadRecords();
+    } catch (err) {
+      toast('Bulk edit failed', { type: 'error', description: err.message });
+    }
+  }
+
+  // Column Quick Stats Popover
+  async function openColumnStatsPopover(anchorEl, col) {
+    const pop = $('cellPopover');
+    pop.innerHTML = `<div class="muted" style="padding:12px;">Analyzing ${escapeHtml(col.name)}...</div>`;
+    positionPopover(anchorEl);
+    try {
+      const st = await api(`/models/${encodeURIComponent(state.currentTable)}/column-stats?column=${encodeURIComponent(col.name)}`);
+      const nullPct = st.totalRows > 0 ? Math.round((st.nullCount / st.totalRows) * 100) : 0;
+      const topHtml = (st.topValues || []).map((b) => {
+        const pct = st.nonNullCount > 0 ? Math.round((b.count / st.nonNullCount) * 100) : 0;
+        return `
+          <div class="top-val-row">
+            <span class="top-val-label" title="${escapeHtml(b.value)}">${escapeHtml(b.value)}</span>
+            <div class="top-val-bar"><div class="top-val-fill" style="width:${pct}%"></div></div>
+            <span class="muted">${b.count}</span>
+          </div>
+        `;
+      }).join('');
+
+      pop.innerHTML = `
+        <div class="popover-header">
+          <span class="popover-title">Σ ${escapeHtml(st.column)} <span class="col-type-tag">${escapeHtml(st.dataType)}</span></span>
+          <button type="button" class="toast-close" id="popClose">&times;</button>
+        </div>
+        <div class="col-stats-grid">
+          <div class="col-stat-box"><div class="col-stat-k">Distinct</div><div class="col-stat-v">${st.distinctCount}</div></div>
+          <div class="col-stat-box"><div class="col-stat-k">Nulls</div><div class="col-stat-v">${st.nullCount} (${nullPct}%)</div></div>
+          ${st.min !== undefined ? `<div class="col-stat-box"><div class="col-stat-k">Min</div><div class="col-stat-v" style="font-size:11px;">${escapeHtml(st.min)}</div></div>` : ''}
+          ${st.max !== undefined ? `<div class="col-stat-box"><div class="col-stat-k">Max</div><div class="col-stat-v" style="font-size:11px;">${escapeHtml(st.max)}</div></div>` : ''}
+          ${st.avg !== undefined && st.avg !== null ? `<div class="col-stat-box" style="grid-column:span 2;"><div class="col-stat-k">Average</div><div class="col-stat-v">${Number(st.avg).toFixed(2)}</div></div>` : ''}
+        </div>
+        ${topHtml ? `<div class="col-stat-k" style="margin-bottom:4px;">Top Values</div>${topHtml}` : ''}
+      `;
+      pop.querySelector('#popClose').addEventListener('click', closePopover);
+      positionPopover(anchorEl);
+    } catch (err) {
+      closePopover();
+      toast('Stats failed', { type: 'error', description: err.message });
+    }
+  }
+
+  // Generate Go Struct, DDL & Truncate
+  async function openGoStructModal() {
+    if (!state.currentTable) return;
+    try {
+      const res = await api(`/models/${encodeURIComponent(state.currentTable)}/struct`);
+      $('jsonModalTitle').textContent = `Go Struct — ${state.currentModel.name}`;
+      $('jsonModalBody').textContent = res.code;
+      $('jsonModalBackdrop').classList.remove('hidden');
+    } catch (err) {
+      toast('Failed to generate struct', { type: 'error', description: err.message });
+    }
+  }
+
+  async function openDDLModal() {
+    if (!state.currentTable) return;
+    try {
+      const res = await api(`/models/${encodeURIComponent(state.currentTable)}/ddl`);
+      $('jsonModalTitle').textContent = `DDL — ${state.currentModel.tableName}`;
+      $('jsonModalBody').textContent = res.ddl;
+      $('jsonModalBackdrop').classList.remove('hidden');
+    } catch (err) {
+      toast('Failed to load DDL', { type: 'error', description: err.message });
+    }
+  }
+
+  async function truncateCurrentTable() {
+    if (!state.currentTable) return;
+    const typed = prompt(`DANGER: This will permanently remove ALL rows in "${state.currentTable}".\nType "${state.currentTable}" to confirm:`);
+    if (typed !== state.currentTable) {
+      if (typed !== null) toast('Truncate cancelled', { type: 'info', description: 'Table name did not match' });
+      return;
+    }
+    try {
+      await api(`/models/${encodeURIComponent(state.currentTable)}/truncate`, { method: 'POST' });
+      toast('Table truncated', { description: `${state.currentTable} is now empty` });
+      await loadRecords();
+      renderSchemaView();
+    } catch (err) {
+      toast('Truncate failed', { type: 'error', description: err.message });
+    }
+  }
+
+  // SQL Formatter & Saved Snippets
+  function formatSQLInput() {
+    const raw = $('sqlInput').value.trim();
+    if (!raw) return;
+    const keywords = ['SELECT', 'FROM', 'WHERE', 'LEFT JOIN', 'RIGHT JOIN', 'INNER JOIN', 'JOIN', 'GROUP BY', 'ORDER BY', 'HAVING', 'LIMIT', 'OFFSET', 'VALUES', 'SET'];
+    let formatted = raw.replace(/\s+/g, ' ');
+    keywords.forEach((kw) => {
+      const re = new RegExp(`\\b${kw}\\b`, 'gi');
+      formatted = formatted.replace(re, `\n${kw}`);
+    });
+    $('sqlInput').value = formatted.trim();
+    toast('SQL formatted', { type: 'info' });
+  }
+
+  function saveSQLSnippet() {
+    const sql = $('sqlInput').value.trim();
+    if (!sql) return;
+    pushSQLHistory(sql);
+    toast('Saved to SQL history');
+  }
+
+  // Export ER Diagram as standalone SVG
+  function exportERDSVG() {
+    const svgEl = $('erdLines');
+    const w = parseInt(svgEl.getAttribute('width') || '1200', 10);
+    const h = parseInt(svgEl.getAttribute('height') || '800', 10);
+    let nodesSvg = '';
+    $('erdNodes').querySelectorAll('.erd-node').forEach((el) => {
+      const x = parseFloat(el.style.left) || 0;
+      const y = parseFloat(el.style.top) || 0;
+      const nw = el.offsetWidth;
+      const nh = el.offsetHeight;
+      const tbl = el.dataset.table;
+      const m = state.models.find((item) => item.tableName === tbl);
+      if (!m) return;
+      nodesSvg += `<g transform="translate(${x},${y})">`;
+      nodesSvg += `<rect width="${nw}" height="${nh}" rx="10" fill="#141418" stroke="#3f3f46" stroke-width="1.2"/>`;
+      nodesSvg += `<rect width="${nw}" height="34" rx="10" fill="#1c1c22"/>`;
+      nodesSvg += `<text x="12" y="22" fill="#fafafa" font-family="Space Grotesk,sans-serif" font-size="13" font-weight="600">${escapeHtml(m.name)}</text>`;
+      m.columns.forEach((c, idx) => {
+        const cy = 54 + idx * 27;
+        const prefix = c.primaryKey ? '[PK] ' : (c.foreignKey ? '[FK] ' : '');
+        nodesSvg += `<text x="12" y="${cy}" fill="#e4e4e7" font-family="Space Grotesk,sans-serif" font-size="11.5">${escapeHtml(prefix + c.name)}</text>`;
+        nodesSvg += `<text x="${nw - 12}" y="${cy}" text-anchor="end" fill="#71717a" font-family="Space Grotesk,sans-serif" font-size="10.5">${escapeHtml(c.dataType)}</text>`;
+      });
+      nodesSvg += `</g>`;
+    });
+    const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="background:#09090b">${svgEl.innerHTML}${nodesSvg}</svg>`;
+    const blob = new Blob([fullSvg], { type: 'image/svg+xml' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `er-diagram-${state.activeDB || 'default'}.svg`;
+    a.click();
+    toast('ER Diagram exported', { description: 'Saved as SVG' });
+  }
+
+  // Explain SQL
+  async function explainSQL() {
+    const sql = $('sqlInput').value.trim();
+    if (!sql) return;
+    $('sqlStatus').textContent = 'Explaining...';
+    $('explainWarnings').classList.add('hidden');
+    try {
+      const res = await api('/explain', { method: 'POST', body: JSON.stringify({ sql }) });
+      const head = $('sqlResultHead');
+      const body = $('sqlResultBody');
+      head.innerHTML = '';
+      body.innerHTML = '';
+      $('sqlStatus').textContent = `EXPLAIN (${res.dialect}) completed in ${res.durationMs.toFixed(2)} ms`;
+
+      if (res.warnings && res.warnings.length > 0) {
+        $('explainWarnings').textContent = '⚠ ' + res.warnings.join(' ');
+        $('explainWarnings').classList.remove('hidden');
+      }
+
+      const trH = document.createElement('tr');
+      (res.columns || []).forEach((c) => {
+        const th = document.createElement('th');
+        th.textContent = c;
+        trH.appendChild(th);
+      });
+      head.appendChild(trH);
+
+      (res.rows || []).forEach((row) => {
+        const tr = document.createElement('tr');
+        (res.columns || []).forEach((c) => {
+          const td = document.createElement('td');
+          td.textContent = row[c] === null || row[c] === undefined ? '' : String(row[c]);
+          tr.appendChild(td);
+        });
+        body.appendChild(tr);
+      });
+    } catch (err) {
+      $('sqlStatus').textContent = `Explain error: ${err.message}`;
+      toast('Explain failed', { type: 'error', description: err.message });
+    }
+  }
+
+  // Live Query Inspector
+  async function loadQueryLogs() {
+    try {
+      const res = await api('/logs');
+      $('queryLogSummary').textContent = `${res.total} queries · ${res.slowCount} slow · avg ${res.avgDurationMs.toFixed(1)} ms`;
+      const filter = $('queryLogFilter').value;
+      const q = ($('queryLogSearch').value || '').toLowerCase();
+
+      const entries = (res.entries || []).filter((e) => {
+        if (filter === 'slow' && !e.slow) return false;
+        if (filter === 'errors' && !e.error) return false;
+        if (q && !e.sql.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const tbody = $('queryLogBody');
+      tbody.innerHTML = '';
+      if (entries.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:36px;color:var(--text-muted);font-family:var(--font-sans);">No matching queries captured yet</td></tr>';
+        return;
+      }
+
+      entries.forEach((e) => {
+        const durClass = e.slow ? 'dur-slow' : (e.durationMs >= 20 ? 'dur-med' : 'dur-fast');
+        const t = new Date(e.timestamp);
+        const timeStr = `${pad2(t.getHours())}:${pad2(t.getMinutes())}:${pad2(t.getSeconds())}`;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${timeStr}</td>
+          <td><span class="badge badge-dialect">${escapeHtml(e.database || 'default')}</span></td>
+          <td><span class="dur-pill ${durClass}">${e.durationMs.toFixed(2)} ms</span></td>
+          <td>${e.rowsAffected}</td>
+          <td title="${escapeHtml(e.sql)}" style="max-width:460px;">${escapeHtml(e.sql)}${e.error ? ` <span style="color:var(--danger);">(${escapeHtml(e.error)})</span>` : ''}</td>
+          <td class="col-actions">
+            <button class="row-action-btn q-open">SQL</button>
+            <button class="row-action-btn q-copy">Copy</button>
+          </td>
+        `;
+        tr.querySelector('.q-open').addEventListener('click', () => {
+          $('sqlInput').value = e.sql;
+          switchTab('sql');
+        });
+        tr.querySelector('.q-copy').addEventListener('click', async () => {
+          await navigator.clipboard.writeText(e.sql);
+          toast('SQL copied');
+        });
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      toast('Failed to load query logs', { type: 'error', description: err.message });
+    }
   }
 
   // JSON Modal
@@ -1514,11 +2235,42 @@
     } else relSection.classList.add('hidden');
   }
 
-  // ER Diagram
+  // ER Diagram (Topological Left-to-Right Layout + Exact Column-Anchored Crow's Foot Connectors)
   function setERDZoom(z) {
     state.erdZoom = Math.min(1.5, Math.max(0.5, Math.round(z * 10) / 10));
     $('erdCanvas').style.transform = `scale(${state.erdZoom})`;
     $('erdZoomLabel').textContent = `${Math.round(state.erdZoom * 100)}%`;
+  }
+
+  function computeERDLevels() {
+    // Parent tables (tables referenced by others but having fewer outgoing FKs) go on the left (depth 0),
+    // child tables flow to the right so FK arrows naturally flow without crossing over cards.
+    const deps = {};
+    state.models.forEach((m) => { deps[m.tableName] = new Set(); });
+    state.models.forEach((m) => {
+      m.columns.forEach((c) => {
+        if (!c.foreignKey) return;
+        const [target] = c.foreignKey.split('.');
+        if (target && target !== m.tableName && deps[m.tableName]) {
+          deps[m.tableName].add(target);
+        }
+      });
+    });
+
+    const levels = {};
+    const getDepth = (tbl, visiting = new Set()) => {
+      if (levels[tbl] !== undefined) return levels[tbl];
+      if (visiting.has(tbl)) return 0;
+      visiting.add(tbl);
+      let maxD = 0;
+      (deps[tbl] || []).forEach((parent) => {
+        if (deps[parent]) maxD = Math.max(maxD, getDepth(parent, visiting) + 1);
+      });
+      levels[tbl] = maxD;
+      return maxD;
+    };
+    state.models.forEach((m) => getDepth(m.tableName));
+    return levels;
   }
 
   function renderERD() {
@@ -1526,24 +2278,40 @@
     nodesEl.innerHTML = '';
     setERDZoom(state.erdZoom);
 
-    const colsPerRow = 3;
-    state.models.forEach((m, idx) => {
-      if (!state.erdPositions[m.tableName]) {
-        state.erdPositions[m.tableName] = { x: 40 + (idx % colsPerRow) * 310, y: 40 + Math.floor(idx / colsPerRow) * 300 };
-      }
-      const pos = state.erdPositions[m.tableName];
+    // Compute initial positions using topological columns
+    const levels = computeERDLevels();
+    const colBuckets = {};
+    state.models.forEach((m) => {
+      const lvl = levels[m.tableName] || 0;
+      if (!colBuckets[lvl]) colBuckets[lvl] = [];
+      colBuckets[lvl].push(m);
+    });
 
+    Object.keys(colBuckets).forEach((lvlKey) => {
+      const lvl = parseInt(lvlKey, 10);
+      let cursorY = 48;
+      colBuckets[lvlKey].forEach((m) => {
+        if (!state.erdPositions[m.tableName]) {
+          state.erdPositions[m.tableName] = { x: 48 + lvl * 350, y: cursorY };
+        }
+        const estHeight = 46 + Math.min(m.columns.length, 14) * 29 + 36;
+        cursorY += estHeight;
+      });
+    });
+
+    state.models.forEach((m) => {
+      const pos = state.erdPositions[m.tableName];
       const node = document.createElement('div');
       node.className = 'erd-node';
       node.dataset.table = m.tableName;
       node.style.left = pos.x + 'px';
       node.style.top = pos.y + 'px';
 
-      const colsHtml = m.columns.slice(0, 12).map((c) => `
-        <div class="erd-col-row">
+      const colsHtml = m.columns.map((c) => `
+        <div class="erd-col-row" data-col="${escapeHtml(c.name)}">
           <span class="erd-col-left">
             ${c.primaryKey ? '<span class="pk-tag">PK</span>' : ''}
-            ${c.foreignKey ? '<span class="fk-tag">FK</span>' : ''}
+            ${c.foreignKey ? `<span class="fk-tag" title="→ ${escapeHtml(c.foreignKey)}">FK</span>` : ''}
             <span>${escapeHtml(c.name)}</span>
           </span>
           <span class="col-type-tag">${escapeHtml(c.dataType)}</span>
@@ -1569,8 +2337,8 @@
         if (e.target.classList.contains('erd-node-open')) return;
         const startX = e.clientX, startY = e.clientY, origX = pos.x, origY = pos.y;
         const onMove = (ev) => {
-          pos.x = Math.max(10, origX + (ev.clientX - startX) / state.erdZoom);
-          pos.y = Math.max(10, origY + (ev.clientY - startY) / state.erdZoom);
+          pos.x = Math.max(12, origX + (ev.clientX - startX) / state.erdZoom);
+          pos.y = Math.max(12, origY + (ev.clientY - startY) / state.erdZoom);
           node.style.left = pos.x + 'px';
           node.style.top = pos.y + 'px';
           drawERDLines();
@@ -1591,38 +2359,316 @@
 
   function drawERDLines() {
     const svg = $('erdLines');
+    const canvas = $('erdCanvas');
     svg.innerHTML = '';
+
     const nodeMap = {};
+    const vp = $('erdViewport');
+    let maxRight = Math.max(1200, vp ? vp.clientWidth : 1200);
+    let maxBottom = Math.max(760, vp ? vp.clientHeight : 760);
+
     $('erdNodes').querySelectorAll('.erd-node').forEach((el) => {
-      nodeMap[el.dataset.table] = {
-        x: parseFloat(el.style.left), y: parseFloat(el.style.top),
-        w: el.offsetWidth, h: el.offsetHeight,
-      };
+      const x = parseFloat(el.style.left) || 0;
+      const y = parseFloat(el.style.top) || 0;
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      maxRight = Math.max(maxRight, x + w + 160);
+      maxBottom = Math.max(maxBottom, y + h + 160);
+
+      const colOffsets = {};
+      el.querySelectorAll('.erd-col-row').forEach((row) => {
+        colOffsets[row.dataset.col] = row.offsetTop + row.offsetHeight / 2;
+      });
+      nodeMap[el.dataset.table] = { x, y, w, h, colOffsets };
     });
 
+    canvas.style.width = maxRight + 'px';
+    canvas.style.height = maxBottom + 'px';
+    svg.style.width = maxRight + 'px';
+    svg.style.height = maxBottom + 'px';
+    svg.setAttribute('width', String(maxRight));
+    svg.setAttribute('height', String(maxBottom));
+    svg.setAttribute('viewBox', `0 0 ${maxRight} ${maxBottom}`);
+
+    const SVG_NS = 'http://www.w3.org/2000/svg';
     const drawn = new Set();
+
     state.models.forEach((m) => {
       m.columns.forEach((c) => {
         if (!c.foreignKey) return;
-        const [targetTbl] = c.foreignKey.split('.');
-        const a = nodeMap[m.tableName], b = nodeMap[targetTbl];
-        if (!a || !b) return;
-        const key = `${m.tableName}.${c.name}->${targetTbl}`;
+        const [targetTbl, targetCol] = c.foreignKey.split('.');
+        const child = nodeMap[m.tableName];
+        const parent = nodeMap[targetTbl];
+        if (!child || !parent) return;
+
+        const key = `${m.tableName}.${c.name}->${targetTbl}.${targetCol}`;
         if (drawn.has(key)) return;
         drawn.add(key);
 
-        const x1 = a.x + a.w / 2, y1 = a.y + a.h / 2;
-        const x2 = b.x + b.w / 2, y2 = b.y + b.h / 2;
-        const cx = (x1 + x2) / 2;
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`);
+        const yChild = child.y + (child.colOffsets[c.name] || child.h / 2);
+        const yParent = parent.y + (parent.colOffsets[targetCol] || parent.h / 2);
+
+        // Choose left/right side based on relative horizontal position
+        let xChild, xParent, dirChild, dirParent;
+        if (child.x >= parent.x + parent.w - 20) {
+          // Child is to the right of Parent: connect Parent.right -> Child.left
+          xParent = parent.x + parent.w;
+          dirParent = 1;
+          xChild = child.x;
+          dirChild = -1;
+        } else if (parent.x >= child.x + child.w - 20) {
+          // Child is to the left of Parent: connect Child.right -> Parent.left
+          xChild = child.x + child.w;
+          dirChild = 1;
+          xParent = parent.x;
+          dirParent = -1;
+        } else {
+          // Vertically stacked: connect right-to-right
+          xParent = parent.x + parent.w;
+          dirParent = 1;
+          xChild = child.x + child.w;
+          dirChild = 1;
+        }
+
+        const stub = 16;
+        const pxStart = xParent + dirParent * stub;
+        const cxEnd = xChild + dirChild * stub;
+        const bend = Math.max(48, Math.abs(cxEnd - pxStart) * 0.45);
+
+        const g = document.createElementNS(SVG_NS, 'g');
+        const title = document.createElementNS(SVG_NS, 'title');
+        title.textContent = `${m.tableName}.${c.name} → ${targetTbl}.${targetCol} (${c.unique ? '1:1' : 'N:1'})`;
+        g.appendChild(title);
+
+        // Main smooth orthogonal-bezier connector
+        const path = document.createElementNS(SVG_NS, 'path');
+        const d = `M ${xParent} ${yParent} L ${pxStart} ${yParent} C ${pxStart + dirParent * bend} ${yParent}, ${cxEnd + dirChild * bend} ${yChild}, ${cxEnd} ${yChild} L ${xChild} ${yChild}`;
+        path.setAttribute('d', d);
         path.setAttribute('fill', 'none');
         path.setAttribute('stroke', '#a78bfa');
-        path.setAttribute('stroke-width', '1.8');
-        path.setAttribute('stroke-dasharray', '5 4');
-        svg.appendChild(path);
+        path.setAttribute('stroke-width', '1.75');
+        path.setAttribute('stroke-opacity', '0.85');
+        g.appendChild(path);
+
+        // "1" tick bar on Parent (PK) side
+        const oneTick = document.createElementNS(SVG_NS, 'line');
+        const tx = xParent + dirParent * 8;
+        oneTick.setAttribute('x1', String(tx));
+        oneTick.setAttribute('y1', String(yParent - 6));
+        oneTick.setAttribute('x2', String(tx));
+        oneTick.setAttribute('y2', String(yParent + 6));
+        oneTick.setAttribute('stroke', '#a78bfa');
+        oneTick.setAttribute('stroke-width', '2');
+        g.appendChild(oneTick);
+
+        // Crow's Foot ("N") or "1" bar on Child (FK) side
+        if (c.unique) {
+          const tick = document.createElementNS(SVG_NS, 'line');
+          const fx = xChild + dirChild * 8;
+          tick.setAttribute('x1', String(fx));
+          tick.setAttribute('y1', String(yChild - 6));
+          tick.setAttribute('x2', String(fx));
+          tick.setAttribute('y2', String(yChild + 6));
+          tick.setAttribute('stroke', '#a78bfa');
+          tick.setAttribute('stroke-width', '2');
+          g.appendChild(tick);
+        } else {
+          const forkBase = xChild + dirChild * 12;
+          const crow = document.createElementNS(SVG_NS, 'path');
+          crow.setAttribute('d', `M ${forkBase} ${yChild} L ${xChild} ${yChild - 6} M ${forkBase} ${yChild} L ${xChild} ${yChild + 6}`);
+          crow.setAttribute('fill', 'none');
+          crow.setAttribute('stroke', '#a78bfa');
+          crow.setAttribute('stroke-width', '1.75');
+          g.appendChild(crow);
+        }
+
+        // Port anchor dots
+        [[xParent, yParent], [xChild, yChild]].forEach(([px, py]) => {
+          const dot = document.createElementNS(SVG_NS, 'circle');
+          dot.setAttribute('cx', String(px));
+          dot.setAttribute('cy', String(py));
+          dot.setAttribute('r', '3');
+          dot.setAttribute('fill', '#10b981');
+          g.appendChild(dot);
+        });
+
+        svg.appendChild(g);
       });
     });
+  }
+
+  // =========================================================================
+  // Context-Aware SQL Autocomplete Engine (Tables, Columns, Dot-Completion, Keywords)
+  // =========================================================================
+  const SQL_KEYWORDS = [
+    'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'IS NULL', 'IS NOT NULL',
+    'ORDER BY', 'GROUP BY', 'HAVING', 'LIMIT', 'OFFSET', 'ASC', 'DESC', 'DISTINCT',
+    'INNER JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'ON', 'AS', 'LIKE', 'ILIKE', 'BETWEEN',
+    'INSERT INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE FROM', 'CASE WHEN', 'THEN', 'ELSE', 'END', 'UNION',
+  ];
+  const SQL_FUNCS = [
+    'COUNT(*)', 'COUNT()', 'SUM()', 'AVG()', 'MIN()', 'MAX()', 'COALESCE()', 'LOWER()', 'UPPER()', 'NOW()',
+  ];
+  let acItems = [];
+  let acIndex = 0;
+
+  function hideSQLAutocomplete() {
+    $('sqlAutocomplete').classList.add('hidden');
+    acItems = [];
+    acIndex = 0;
+  }
+
+  function updateSQLAutocomplete(forceShow = false) {
+    const ta = $('sqlInput');
+    const pos = ta.selectionStart;
+    const before = ta.value.slice(0, pos);
+    const fullSQL = ta.value;
+
+    // Detect token being typed (supports "table.col" dot notation)
+    const tokenMatch = before.match(/([a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z0-9_]*)$/);
+    const prefixTable = tokenMatch && tokenMatch[1] ? tokenMatch[1].slice(0, -1) : '';
+    const partial = tokenMatch ? tokenMatch[2] : '';
+
+    if (!forceShow && !prefixTable && partial.length < 1) {
+      hideSQLAutocomplete();
+      return;
+    }
+
+    const low = partial.toLowerCase();
+    const candidates = [];
+    const seen = new Set();
+    const pushItem = (label, insert, kind, meta = '') => {
+      const k = `${kind}:${label}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      candidates.push({ label, insert, kind, meta });
+    };
+
+    // Case 1: Dot completion ("users." -> columns of users)
+    if (prefixTable) {
+      const m = state.models.find((x) => x.tableName.toLowerCase() === prefixTable.toLowerCase());
+      if (m) {
+        m.columns.forEach((c) => {
+          if (!low || c.name.toLowerCase().includes(low)) {
+            pushItem(c.name, c.name, 'column', c.dataType);
+          }
+        });
+      }
+    } else {
+      // Check clause right before current word
+      const beforeWord = before.slice(0, before.length - partial.length).trimEnd();
+      const expectTable = /\b(FROM|JOIN|INTO|UPDATE|TABLE)\s*$/i.test(beforeWord);
+
+      // Tables mentioned anywhere in the query get prioritized columns
+      const referencedTables = new Set();
+      state.models.forEach((m) => {
+        if (new RegExp(`\\b${m.tableName}\\b`, 'i').test(fullSQL)) referencedTables.add(m.tableName);
+      });
+
+      if (expectTable) {
+        state.models.forEach((m) => {
+          if (!low || m.tableName.toLowerCase().includes(low)) {
+            pushItem(m.tableName, m.tableName, 'table', `${m.rowCount} rows`);
+          }
+        });
+      } else {
+        // Columns from referenced tables first, then all tables
+        state.models.forEach((m) => {
+          if (referencedTables.size === 0 || referencedTables.has(m.tableName)) {
+            m.columns.forEach((c) => {
+              if (!low || c.name.toLowerCase().includes(low)) {
+                pushItem(c.name, c.name, 'column', `${m.tableName}.${c.dataType}`);
+              }
+            });
+          }
+        });
+        state.models.forEach((m) => {
+          if (!low || m.tableName.toLowerCase().includes(low)) {
+            pushItem(m.tableName, m.tableName, 'table', `${m.rowCount} rows`);
+          }
+        });
+        SQL_FUNCS.forEach((fn) => {
+          if (!low || fn.toLowerCase().includes(low)) pushItem(fn, fn, 'func', 'fn');
+        });
+        SQL_KEYWORDS.forEach((kw) => {
+          if (!low || kw.toLowerCase().startsWith(low)) pushItem(kw, kw + ' ', 'keyword', 'sql');
+        });
+      }
+    }
+
+    acItems = candidates.slice(0, 14);
+    acIndex = 0;
+    if (acItems.length === 0) {
+      hideSQLAutocomplete();
+      return;
+    }
+    renderSQLAutocomplete();
+  }
+
+  function renderSQLAutocomplete() {
+    const box = $('sqlAutocomplete');
+    box.innerHTML = '';
+    acItems.forEach((it, idx) => {
+      const row = document.createElement('div');
+      row.className = `sql-ac-item ${idx === acIndex ? 'active' : ''}`;
+      row.innerHTML = `
+        <span>${escapeHtml(it.label)} <span class="muted" style="font-size:10.5px;">${escapeHtml(it.meta)}</span></span>
+        <span class="sql-ac-kind ${it.kind}">${it.kind}</span>
+      `;
+      row.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        applySQLCompletion(it);
+      });
+      box.appendChild(row);
+    });
+    box.classList.remove('hidden');
+  }
+
+  function applySQLCompletion(item) {
+    const ta = $('sqlInput');
+    const pos = ta.selectionStart;
+    const before = ta.value.slice(0, pos);
+    const after = ta.value.slice(pos);
+    const partialMatch = before.match(/[a-zA-Z0-9_]*$/);
+    const partialLen = partialMatch ? partialMatch[0].length : 0;
+    const newBefore = before.slice(0, before.length - partialLen) + item.insert;
+    ta.value = newBefore + after;
+    const cursorPos = item.insert.endsWith('()') ? newBefore.length - 1 : newBefore.length;
+    ta.setSelectionRange(cursorPos, cursorPos);
+    ta.focus();
+    hideSQLAutocomplete();
+  }
+
+  function handleSQLKeydown(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      hideSQLAutocomplete();
+      runSQL();
+      return;
+    }
+    if (e.ctrlKey && e.code === 'Space') {
+      e.preventDefault();
+      updateSQLAutocomplete(true);
+      return;
+    }
+    const visible = !$('sqlAutocomplete').classList.contains('hidden') && acItems.length > 0;
+    if (!visible) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      acIndex = (acIndex + 1) % acItems.length;
+      renderSQLAutocomplete();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      acIndex = (acIndex - 1 + acItems.length) % acItems.length;
+      renderSQLAutocomplete();
+    } else if (e.key === 'Tab' || e.key === 'Enter') {
+      e.preventDefault();
+      applySQLCompletion(acItems[acIndex]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      hideSQLAutocomplete();
+    }
   }
 
   // SQL Console
@@ -1722,10 +2768,13 @@
         hint: `${m.rowCount} rows`,
         action: () => { selectModel(m.tableName); switchTab('data'); },
       })),
+      { label: 'View: Database Overview', hint: 'Tab', action: () => switchTab('overview') },
       { label: 'View: Data Browser', hint: 'Tab', action: () => switchTab('data') },
       { label: 'View: Schema & Indexes', hint: 'Tab', action: () => switchTab('schema') },
       { label: 'View: ER Diagram', hint: 'Tab', action: () => switchTab('erd') },
       { label: 'View: SQL Console', hint: 'Tab', action: () => switchTab('sql') },
+      { label: 'View: Live Query Inspector', hint: 'Tab', action: () => switchTab('queries') },
+      { label: 'Action: Generate Go Struct', hint: 'Code', action: openGoStructModal },
       { label: 'Action: Toggle Light / Dark Theme', hint: 'Theme', action: toggleTheme },
     ];
 

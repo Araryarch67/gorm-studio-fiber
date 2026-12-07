@@ -15,6 +15,10 @@ import (
 	"gorm.io/gorm"
 )
 
+func (s *Studio) session() *gorm.DB {
+	return s.db.Session(&gorm.Session{NewDB: true})
+}
+
 func (s *Studio) quoteIdent(ident string) string {
 	stmt := &gorm.Statement{DB: s.db}
 	return stmt.Quote(ident)
@@ -162,7 +166,7 @@ func (s *Studio) listRecords(table string, req RecordsRequest) (*RecordsResponse
 	// Total count
 	var total int64
 	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM %s%s", qTable, whereSQL)
-	if err := s.db.Raw(countSQL, args...).Scan(&total).Error; err != nil {
+	if err := s.session().Raw(countSQL, args...).Scan(&total).Error; err != nil {
 		return nil, err
 	}
 
@@ -193,7 +197,7 @@ func (s *Studio) listRecords(table string, req RecordsRequest) (*RecordsResponse
 	offset := (req.Page - 1) * req.PageSize
 	querySQL := fmt.Sprintf("SELECT * FROM %s%s%s LIMIT %d OFFSET %d", qTable, whereSQL, orderSQL, req.PageSize, offset)
 
-	rows, err := s.db.Raw(querySQL, args...).Rows()
+	rows, err := s.session().Raw(querySQL, args...).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +207,7 @@ func (s *Studio) listRecords(table string, req RecordsRequest) (*RecordsResponse
 	if err != nil {
 		return nil, err
 	}
+	s.stripHiddenColumns(model.TableName, records)
 	s.maskRecordSlice(records)
 
 	totalPages := int(math.Ceil(float64(total) / float64(req.PageSize)))
@@ -242,17 +247,19 @@ func (s *Studio) getRecord(table, id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.stripHiddenColumns(model.TableName, records)
 	s.maskRecordSlice(records)
 	if len(records) == 0 {
 		return nil, gorm.ErrRecordNotFound
 	}
+	s.stripHiddenColumns(model.TableName, records)
 	s.maskRecord(records[0])
 	return records[0], nil
 }
 
 func (s *Studio) createRecord(table string, data map[string]any) (map[string]any, error) {
-	if s.cfg.ReadOnly {
-		return nil, errors.New("studio is in read-only mode")
+	if s.isTableReadOnly(table) {
+		return nil, errors.New("table is read-only")
 	}
 	model, err := s.getModel(table)
 	if err != nil {
@@ -333,8 +340,8 @@ func (s *Studio) createRecord(table string, data map[string]any) (map[string]any
 }
 
 func (s *Studio) updateRecord(table, id string, data map[string]any) (map[string]any, error) {
-	if s.cfg.ReadOnly {
-		return nil, errors.New("studio is in read-only mode")
+	if s.isTableReadOnly(table) {
+		return nil, errors.New("table is read-only")
 	}
 	model, err := s.getModel(table)
 	if err != nil {
@@ -382,8 +389,8 @@ func (s *Studio) updateRecord(table, id string, data map[string]any) (map[string
 }
 
 func (s *Studio) deleteRecord(table, id string, force bool) error {
-	if s.cfg.ReadOnly {
-		return errors.New("studio is in read-only mode")
+	if s.isTableReadOnly(table) {
+		return errors.New("table is read-only")
 	}
 	model, err := s.getModel(table)
 	if err != nil {
@@ -424,8 +431,8 @@ func (s *Studio) deleteRecord(table, id string, force bool) error {
 }
 
 func (s *Studio) restoreRecord(table, id string) (map[string]any, error) {
-	if s.cfg.ReadOnly {
-		return nil, errors.New("studio is in read-only mode")
+	if s.isTableReadOnly(table) {
+		return nil, errors.New("table is read-only")
 	}
 	model, err := s.getModel(table)
 	if err != nil {
@@ -455,8 +462,8 @@ func (s *Studio) restoreRecord(table, id string) (map[string]any, error) {
 }
 
 func (s *Studio) importRecords(table string, req ImportRequest) (int, error) {
-	if s.cfg.ReadOnly {
-		return 0, errors.New("studio is in read-only mode")
+	if s.isTableReadOnly(table) {
+		return 0, errors.New("table is read-only")
 	}
 	model, err := s.getModel(table)
 	if err != nil {
@@ -545,8 +552,8 @@ func findSoftDeleteColumn(model *ModelInfo) string {
 }
 
 func (s *Studio) bulkDeleteRecords(table string, ids []any) (int64, error) {
-	if s.cfg.ReadOnly {
-		return 0, errors.New("studio is in read-only mode")
+	if s.isTableReadOnly(table) {
+		return 0, errors.New("table is read-only")
 	}
 	if len(ids) == 0 {
 		return 0, errors.New("no ids provided")
@@ -569,6 +576,56 @@ func (s *Studio) bulkDeleteRecords(table string, ids []any) (int64, error) {
 		strings.Join(placeholders, ", "),
 	)
 	tx := s.db.Exec(q, ids...)
+	return tx.RowsAffected, tx.Error
+}
+
+func (s *Studio) bulkUpdateRecords(table string, ids []any, data map[string]any) (int64, error) {
+	if s.isTableReadOnly(table) {
+		return 0, errors.New("table is read-only")
+	}
+	if len(ids) == 0 {
+		return 0, errors.New("no ids provided")
+	}
+	model, err := s.getModel(table)
+	if err != nil {
+		return 0, err
+	}
+	if model.PrimaryKey == "" {
+		return 0, fmt.Errorf("table %q has no primary key", table)
+	}
+
+	colMap := make(map[string]ColumnInfo, len(model.Columns))
+	for _, c := range model.Columns {
+		colMap[c.Name] = c
+	}
+
+	var sets []string
+	var values []any
+	for k, v := range data {
+		col, ok := colMap[k]
+		if !ok || col.PrimaryKey {
+			continue
+		}
+		sets = append(sets, fmt.Sprintf("%s = ?", s.quoteIdent(col.Name)))
+		values = append(values, coerceValue(v, col))
+	}
+	if len(sets) == 0 {
+		return 0, errors.New("no updatable columns provided")
+	}
+
+	placeholders := make([]string, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		values = append(values, id)
+	}
+
+	q := fmt.Sprintf("UPDATE %s SET %s WHERE %s IN (%s)",
+		s.quoteIdent(model.TableName),
+		strings.Join(sets, ", "),
+		s.quoteIdent(model.PrimaryKey),
+		strings.Join(placeholders, ", "),
+	)
+	tx := s.db.Exec(q, values...)
 	return tx.RowsAffected, tx.Error
 }
 
@@ -601,11 +658,26 @@ func (s *Studio) exportRecords(table string, req RecordsRequest, format string) 
 	if err != nil {
 		return nil, "", err
 	}
+	s.stripHiddenColumns(model.TableName, records)
 	s.maskRecordSlice(records)
 
-	if strings.EqualFold(format, "json") {
+	// Filter cols list to exclude hidden columns
+	visibleCols := make([]string, 0, len(cols))
+	for _, c := range cols {
+		if !s.isColumnHidden(model.TableName, c) {
+			visibleCols = append(visibleCols, c)
+		}
+	}
+	cols = visibleCols
+
+	switch strings.ToLower(format) {
+	case "json":
 		b, err := json.MarshalIndent(records, "", "  ")
 		return b, "application/json", err
+	case "sql":
+		return s.formatSQLDump(model.TableName, cols, records), "application/sql; charset=utf-8", nil
+	case "go":
+		return s.formatGoSeeder(model, cols, records), "text/plain; charset=utf-8", nil
 	}
 
 	var buf bytes.Buffer
@@ -748,6 +820,360 @@ func scanRowsToMaps(rows *sql.Rows) ([]string, []map[string]any, error) {
 		return nil, nil, err
 	}
 	return cols, results, nil
+}
+
+func (s *Studio) explainSQL(rawSQL string) (*ExplainResponse, error) {
+	if s.cfg.DisableSQLConsole {
+		return nil, errors.New("SQL console is disabled")
+	}
+	trimmed := strings.TrimSpace(rawSQL)
+	if trimmed == "" {
+		return nil, errors.New("SQL query cannot be empty")
+	}
+	if !isReadOnlySQL(trimmed) {
+		return nil, errors.New("EXPLAIN only supports read-only SELECT/WITH queries")
+	}
+
+	dialect := strings.ToLower(s.dialectName())
+	var explainStmt string
+	switch dialect {
+	case "sqlite":
+		explainStmt = "EXPLAIN QUERY PLAN " + trimmed
+	case "postgres", "postgresql":
+		explainStmt = "EXPLAIN (FORMAT TEXT) " + trimmed
+	default:
+		explainStmt = "EXPLAIN " + trimmed
+	}
+
+	start := time.Now()
+	rows, err := s.db.Raw(explainStmt).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols, records, err := scanRowsToMaps(rows)
+	if err != nil {
+		return nil, err
+	}
+
+	warnings := make([]string, 0)
+	for _, r := range records {
+		for _, v := range r {
+			txt := strings.ToUpper(fmt.Sprint(v))
+			if strings.Contains(txt, "SCAN ") && !strings.Contains(txt, "USING INDEX") && !strings.Contains(txt, "USING COVERING INDEX") {
+				warnings = append(warnings, "Full table scan detected: consider adding an index on filtered/joined columns.")
+				break
+			}
+			if strings.Contains(txt, "SEQ SCAN") || txt == "ALL" {
+				warnings = append(warnings, "Sequential / full table scan detected: consider adding an index.")
+				break
+			}
+		}
+	}
+
+	return &ExplainResponse{
+		Dialect:    s.dialectName(),
+		Columns:    cols,
+		Rows:       records,
+		Warnings:   warnings,
+		DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+	}, nil
+}
+
+func (s *Studio) columnStats(table, colName string) (*ColumnStatsResponse, error) {
+	model, err := s.getModel(table)
+	if err != nil {
+		return nil, err
+	}
+	var targetCol *ColumnInfo
+	for i := range model.Columns {
+		if model.Columns[i].Name == colName {
+			targetCol = &model.Columns[i]
+			break
+		}
+	}
+	if targetCol == nil {
+		return nil, fmt.Errorf("column %q not found in table %q", colName, table)
+	}
+
+	qTable := s.quoteIdent(model.TableName)
+	qCol := s.quoteIdent(targetCol.Name)
+
+	resp := &ColumnStatsResponse{
+		Table:     model.TableName,
+		Column:    targetCol.Name,
+		DataType:  targetCol.DataType,
+		TopValues: make([]TopValueBucket, 0),
+	}
+
+	_ = s.db.Raw(fmt.Sprintf("SELECT COUNT(*) FROM %s", qTable)).Scan(&resp.TotalRows).Error
+	_ = s.db.Raw(fmt.Sprintf("SELECT COUNT(%s) FROM %s", qCol, qTable)).Scan(&resp.NonNullCount).Error
+	resp.NullCount = resp.TotalRows - resp.NonNullCount
+	_ = s.db.Raw(fmt.Sprintf("SELECT COUNT(DISTINCT %s) FROM %s", qCol, qTable)).Scan(&resp.DistinctCount).Error
+
+	if targetCol.DataType == "int" || targetCol.DataType == "float" || targetCol.DataType == "datetime" {
+		rows, err := s.db.Raw(fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s", qCol, qCol, qTable)).Rows()
+		if err == nil {
+			defer rows.Close()
+			if rows.Next() {
+				var minV, maxV any
+				if rows.Scan(&minV, &maxV) == nil {
+					if b, ok := minV.([]byte); ok {
+						minV = string(b)
+					}
+					if b, ok := maxV.([]byte); ok {
+						maxV = string(b)
+					}
+					resp.Min = minV
+					resp.Max = maxV
+				}
+			}
+		}
+	}
+	if targetCol.DataType == "int" || targetCol.DataType == "float" {
+		var avg sql.NullFloat64
+		if err := s.db.Raw(fmt.Sprintf("SELECT AVG(%s) FROM %s", qCol, qTable)).Scan(&avg).Error; err == nil && avg.Valid {
+			val := avg.Float64
+			resp.Avg = &val
+		}
+	}
+
+	// Top 5 most frequent values (skip masked columns)
+	if !s.maskedCols[strings.ToLower(targetCol.Name)] {
+		topQ := fmt.Sprintf("SELECT %s AS val, COUNT(*) AS cnt FROM %s WHERE %s IS NOT NULL GROUP BY %s ORDER BY cnt DESC LIMIT 5", qCol, qTable, qCol, qCol)
+		rows, err := s.db.Raw(topQ).Rows()
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var v any
+				var cnt int64
+				if rows.Scan(&v, &cnt) == nil {
+					if b, ok := v.([]byte); ok {
+						v = string(b)
+					}
+					resp.TopValues = append(resp.TopValues, TopValueBucket{Value: v, Count: cnt})
+				}
+			}
+		}
+	}
+
+	return resp, nil
+}
+
+func (s *Studio) generateDDL(table string) (string, error) {
+	model, err := s.getModel(table)
+	if err != nil {
+		return "", err
+	}
+
+	// On SQLite, return the exact CREATE TABLE DDL from sqlite_master if available
+	if strings.EqualFold(s.dialectName(), "sqlite") {
+		var sqlText string
+		if err := s.session().Raw("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", model.TableName).Scan(&sqlText).Error; err == nil && strings.TrimSpace(sqlText) != "" {
+			return sqlText + ";\n", nil
+		}
+	}
+
+	// Portable synthesized DDL for Postgres, MySQL, SQL Server, etc.
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("CREATE TABLE %s (\n", s.quoteIdent(model.TableName)))
+	for i, c := range model.Columns {
+		colType := c.RawType
+		if colType == "" {
+			colType = strings.ToUpper(c.DataType)
+		}
+		var parts []string
+		parts = append(parts, "  "+s.quoteIdent(c.Name), colType)
+		if c.PrimaryKey {
+			parts = append(parts, "PRIMARY KEY")
+		}
+		if c.Unique && !c.PrimaryKey {
+			parts = append(parts, "UNIQUE")
+		}
+		if !c.Nullable && !c.PrimaryKey {
+			parts = append(parts, "NOT NULL")
+		}
+		if c.DefaultValue != "" {
+			parts = append(parts, "DEFAULT "+c.DefaultValue)
+		}
+		line := strings.Join(parts, " ")
+		if i < len(model.Columns)-1 {
+			line += ","
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteString(");\n")
+	return b.String(), nil
+}
+
+func (s *Studio) truncateTable(table string) error {
+	if s.isTableReadOnly(table) {
+		return errors.New("table is read-only")
+	}
+	model, err := s.getModel(table)
+	if err != nil {
+		return err
+	}
+	qTable := s.quoteIdent(model.TableName)
+	dialect := strings.ToLower(s.dialectName())
+	var q string
+	switch dialect {
+	case "postgres", "postgresql":
+		q = fmt.Sprintf("TRUNCATE TABLE %s RESTART IDENTITY CASCADE", qTable)
+	case "mysql", "mariadb":
+		q = fmt.Sprintf("TRUNCATE TABLE %s", qTable)
+	default:
+		q = fmt.Sprintf("DELETE FROM %s", qTable)
+	}
+	return s.session().Exec(q).Error
+}
+
+func (s *Studio) generateGoStruct(table string) (string, error) {
+	model, err := s.getModel(table)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("type %s struct {\n", model.Name))
+	for _, c := range model.Columns {
+		fieldName := c.FieldName
+		if fieldName == "" {
+			fieldName = toPascalCase(c.Name)
+		}
+		goType := goTypeForColumn(c)
+		var tags []string
+		tags = append(tags, "column:"+c.Name)
+		if c.PrimaryKey {
+			tags = append(tags, "primaryKey")
+		}
+		if c.AutoIncrement {
+			tags = append(tags, "autoIncrement")
+		}
+		if c.Unique {
+			tags = append(tags, "uniqueIndex")
+		}
+		if !c.Nullable && !c.PrimaryKey {
+			tags = append(tags, "not null")
+		}
+		if c.DefaultValue != "" {
+			tags = append(tags, "default:"+c.DefaultValue)
+		}
+		b.WriteString(fmt.Sprintf("\t%s %s `gorm:\"%s\" json:\"%s\"`\n", fieldName, goType, strings.Join(tags, ";"), c.Name))
+	}
+	b.WriteString("}\n\n")
+	b.WriteString(fmt.Sprintf("func (%s) TableName() string { return %q }\n", model.Name, model.TableName))
+	return b.String(), nil
+}
+
+func goTypeForColumn(c ColumnInfo) string {
+	if strings.EqualFold(c.Name, "deleted_at") {
+		return "gorm.DeletedAt"
+	}
+	base := "string"
+	switch c.DataType {
+	case "int":
+		if c.PrimaryKey {
+			base = "uint"
+		} else {
+			base = "int64"
+		}
+	case "float":
+		base = "float64"
+	case "bool":
+		base = "bool"
+	case "datetime":
+		base = "time.Time"
+	case "bytes":
+		return "[]byte"
+	}
+	if c.Nullable && !c.PrimaryKey {
+		return "*" + base
+	}
+	return base
+}
+
+func (s *Studio) formatSQLDump(table string, cols []string, records []map[string]any) []byte {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("-- GORM Studio SQL Dump for table %s\n\n", table))
+	qCols := make([]string, len(cols))
+	for i, c := range cols {
+		qCols[i] = s.quoteIdent(c)
+	}
+	colHeader := strings.Join(qCols, ", ")
+	qTable := s.quoteIdent(table)
+
+	for _, rec := range records {
+		vals := make([]string, len(cols))
+		for i, c := range cols {
+			v := rec[c]
+			switch x := v.(type) {
+			case nil:
+				vals[i] = "NULL"
+			case bool:
+				if x {
+					vals[i] = "TRUE"
+				} else {
+					vals[i] = "FALSE"
+				}
+			case int, int64, int32, uint, uint64, float64, float32:
+				vals[i] = fmt.Sprint(x)
+			default:
+				escaped := strings.ReplaceAll(fmt.Sprint(x), "'", "''")
+				vals[i] = "'" + escaped + "'"
+			}
+		}
+		b.WriteString(fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s);\n", qTable, colHeader, strings.Join(vals, ", ")))
+	}
+	return []byte(b.String())
+}
+
+func (s *Studio) formatGoSeeder(model *ModelInfo, cols []string, records []map[string]any) []byte {
+	colMeta := make(map[string]ColumnInfo, len(model.Columns))
+	for _, c := range model.Columns {
+		colMeta[c.Name] = c
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("// GORM Seeder for %s (%d records)\n", model.Name, len(records)))
+	b.WriteString(fmt.Sprintf("seeds := []%s{\n", model.Name))
+	for _, rec := range records {
+		b.WriteString("\t{\n")
+		for _, c := range cols {
+			v := rec[c]
+			if v == nil {
+				continue
+			}
+			meta := colMeta[c]
+			field := meta.FieldName
+			if field == "" {
+				field = toPascalCase(c)
+			}
+			switch x := v.(type) {
+			case bool, int, int64, float64:
+				b.WriteString(fmt.Sprintf("\t\t%s: %v,\n", field, x))
+			default:
+				b.WriteString(fmt.Sprintf("\t\t%s: %q,\n", field, fmt.Sprint(x)))
+			}
+		}
+		b.WriteString("\t},\n")
+	}
+	b.WriteString("}\n")
+	b.WriteString("db.Create(&seeds)\n")
+	return []byte(b.String())
+}
+
+func (s *Studio) stripHiddenColumns(table string, records []map[string]any) {
+	m, ok := s.hiddenCols[strings.ToLower(table)]
+	if !ok || len(m) == 0 {
+		return
+	}
+	for _, r := range records {
+		for k := range r {
+			if m[strings.ToLower(k)] {
+				delete(r, k)
+			}
+		}
+	}
 }
 
 func (s *Studio) maskRecord(rec map[string]any) {

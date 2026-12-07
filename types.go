@@ -2,15 +2,18 @@ package gormstudio
 
 // StudioInfo represents global metadata about the mounted Studio instance.
 type StudioInfo struct {
-	Title             string `json:"title"`
-	Version           string `json:"version"`
-	Dialect           string `json:"dialect"`
-	Database          string `json:"database"`
-	ReadOnly          bool   `json:"readOnly"`
-	DisableSQLConsole bool   `json:"disableSQLConsole"`
-	DefaultPageSize   int    `json:"defaultPageSize"`
-	MaxPageSize       int    `json:"maxPageSize"`
-	ModelCount        int    `json:"modelCount"`
+	Title             string   `json:"title"`
+	Version           string   `json:"version"`
+	Dialect           string   `json:"dialect"`
+	Database          string   `json:"database"`
+	ActiveDB          string   `json:"activeDB"`
+	Databases         []string `json:"databases"`
+	ReadOnly          bool     `json:"readOnly"`
+	DisableSQLConsole bool     `json:"disableSQLConsole"`
+	QueryLogEnabled   bool     `json:"queryLogEnabled"`
+	DefaultPageSize   int      `json:"defaultPageSize"`
+	MaxPageSize       int      `json:"maxPageSize"`
+	ModelCount        int      `json:"modelCount"`
 }
 
 // ModelInfo describes a database table / GORM model.
@@ -21,6 +24,7 @@ type ModelInfo struct {
 	PrimaryKey  string         `json:"primaryKey"`  // Primary key column name (first PK if composite)
 	PrimaryKeys []string       `json:"primaryKeys"` // All primary key column names
 	HasSoftDel  bool           `json:"hasSoftDelete"`
+	ReadOnly    bool           `json:"readOnly"`   // True if global ReadOnly or listed in ReadOnlyTables
 	Registered  bool           `json:"registered"` // True if explicitly passed in Config.Models
 	Columns     []ColumnInfo   `json:"columns"`
 	Relations   []RelationInfo `json:"relations"`
@@ -93,6 +97,42 @@ type RecordsResponse struct {
 // BulkDeleteRequest is the payload for POST /api/models/:table/records/bulk-delete.
 type BulkDeleteRequest struct {
 	IDs []any `json:"ids"`
+}
+
+// BulkUpdateRequest is the payload for POST /api/models/:table/records/bulk-update.
+type BulkUpdateRequest struct {
+	IDs  []any          `json:"ids"`
+	Data map[string]any `json:"data"`
+}
+
+// ExplainResponse is returned by POST /api/explain.
+type ExplainResponse struct {
+	Dialect    string           `json:"dialect"`
+	Columns    []string         `json:"columns"`
+	Rows       []map[string]any `json:"rows"`
+	Warnings   []string         `json:"warnings"`
+	DurationMs float64          `json:"durationMs"`
+}
+
+// ColumnStatsResponse summarizes distribution and aggregates for a single column.
+type ColumnStatsResponse struct {
+	Table         string           `json:"table"`
+	Column        string           `json:"column"`
+	DataType      string           `json:"dataType"`
+	TotalRows     int64            `json:"totalRows"`
+	NonNullCount  int64            `json:"nonNullCount"`
+	NullCount     int64            `json:"nullCount"`
+	DistinctCount int64            `json:"distinctCount"`
+	Min           any              `json:"min,omitempty"`
+	Max           any              `json:"max,omitempty"`
+	Avg           *float64         `json:"avg,omitempty"`
+	TopValues     []TopValueBucket `json:"topValues"`
+}
+
+// TopValueBucket represents a value and its occurrence count.
+type TopValueBucket struct {
+	Value any   `json:"value"`
+	Count int64 `json:"count"`
 }
 
 // SQLQueryRequest is the payload for POST /api/query.

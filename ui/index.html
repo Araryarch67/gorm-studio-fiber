@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{{TITLE}}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="{{ASSETS_BASE}}/styles.css" />
   <script>
     window.__GORM_STUDIO_CONFIG__ = {
@@ -28,10 +31,15 @@
           <span id="brandTitle" class="brand-title">{{TITLE}}</span>
         </div>
         <span id="dialectBadge" class="badge badge-dialect">loading...</span>
+        <select id="dbSwitcher" class="toolbar-select hidden" title="Switch database"></select>
         <span id="readOnlyBadge" class="badge badge-warning hidden">READ ONLY</span>
       </div>
 
       <nav class="topbar-tabs" role="tablist">
+        <button class="tab-btn" data-tab="overview" id="tabOverview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          Overview
+        </button>
         <button class="tab-btn active" data-tab="data" id="tabData">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg>
           Data
@@ -42,11 +50,15 @@
         </button>
         <button class="tab-btn" data-tab="erd" id="tabERD">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="8" height="7" rx="1"/><rect x="14" y="14" width="8" height="7" rx="1"/><path d="M10 6.5h4v11h-4"/></svg>
-          ER Diagram
+          ERD
         </button>
         <button class="tab-btn" data-tab="sql" id="tabSQL">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          SQL Console
+          SQL
+        </button>
+        <button class="tab-btn" data-tab="queries" id="tabQueries">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          Queries
         </button>
       </nav>
 
@@ -55,6 +67,7 @@
           <span>Quick Jump</span>
           <kbd class="kbd">Ctrl+K</kbd>
         </button>
+        <button id="btnShortcuts" class="icon-btn" title="Keyboard Shortcuts (?)">?</button>
         <button id="btnRefreshSchema" class="icon-btn" title="Refresh schema & counts">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
         </button>
@@ -96,6 +109,19 @@
           </div>
         </section>
 
+        <!-- OVERVIEW VIEW -->
+        <section id="viewOverview" class="view-section hidden">
+          <div class="schema-container">
+            <div class="schema-header">
+              <h1>Database Overview</h1>
+              <p id="overviewSubtitle" class="muted">Live telemetry & table distribution</p>
+            </div>
+            <div id="overviewCards" class="stats-cards-grid"></div>
+            <h3 class="section-subtitle">Tables by Row Count</h3>
+            <div id="overviewTableBars" class="overview-bars"></div>
+          </div>
+        </section>
+
         <!-- DATA VIEW -->
         <section id="viewData" class="view-section">
           <div class="toolbar">
@@ -119,12 +145,20 @@
                 <option value="trashed">Trashed only</option>
               </select>
               <div class="dropdown">
+                <button id="btnViewsMenu" class="btn btn-secondary">Views</button>
+                <div id="viewsDropdown" class="dropdown-menu hidden"></div>
+              </div>
+              <div class="dropdown">
                 <button id="btnColumnsMenu" class="btn btn-secondary">Columns</button>
                 <div id="columnsDropdown" class="dropdown-menu hidden"></div>
               </div>
+              <button id="btnDensityToggle" class="btn btn-ghost btn-sm" title="Toggle row density">Compact</button>
             </div>
 
             <div class="toolbar-right">
+              <button id="btnBulkEdit" class="btn btn-secondary hidden">
+                Bulk Edit (<span id="selectedCountEdit">0</span>)
+              </button>
               <button id="btnBulkDelete" class="btn btn-danger hidden">
                 Delete (<span id="selectedCount">0</span>)
               </button>
@@ -132,8 +166,10 @@
               <div class="dropdown">
                 <button id="btnExportMenu" class="btn btn-secondary">Export</button>
                 <div id="exportDropdown" class="dropdown-menu dropdown-right hidden">
-                  <button class="dropdown-item" data-export="csv">Export as CSV</button>
-                  <button class="dropdown-item" data-export="json">Export as JSON</button>
+                  <button class="dropdown-item" data-export="csv">Export as CSV (.csv)</button>
+                  <button class="dropdown-item" data-export="json">Export as JSON (.json)</button>
+                  <button class="dropdown-item" data-export="sql">Export SQL Dump (.sql)</button>
+                  <button class="dropdown-item" data-export="go">Export Go Seeder (.go)</button>
                 </div>
               </div>
               <button id="btnReloadRecords" class="btn btn-secondary" title="Reload records">Reload</button>
@@ -188,10 +224,15 @@
         <!-- SCHEMA VIEW -->
         <section id="viewSchema" class="view-section hidden">
           <div class="schema-container">
-            <div class="schema-header">
+            <div class="schema-header" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
               <div>
                 <h1 id="schemaModelName">—</h1>
                 <p id="schemaModelMeta" class="muted"></p>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button id="btnViewDDL" class="btn btn-secondary btn-sm">View DDL</button>
+                <button id="btnCopyGoStruct" class="btn btn-secondary btn-sm">Generate Go Struct</button>
+                <button id="btnTruncateTable" class="btn btn-danger btn-sm">Truncate Table</button>
               </div>
             </div>
             <h3 class="section-subtitle">Columns</h3>
@@ -245,6 +286,7 @@
               </div>
             </div>
             <div class="toolbar-right">
+              <button id="btnERDExportSVG" class="btn btn-secondary btn-sm">Export SVG</button>
               <button id="btnERDZoomOut" class="btn btn-secondary btn-sm">-</button>
               <span id="erdZoomLabel" class="muted" style="min-width:44px;text-align:center;">100%</span>
               <button id="btnERDZoomIn" class="btn btn-secondary btn-sm">+</button>
@@ -268,12 +310,19 @@
                 <div class="sql-editor-actions">
                   <button id="btnSQLTemplate" class="btn btn-ghost btn-sm">SELECT</button>
                   <button id="btnSQLCount" class="btn btn-ghost btn-sm">COUNT</button>
+                  <button id="btnSQLFormat" class="btn btn-ghost btn-sm">Format</button>
+                  <button id="btnSQLSave" class="btn btn-ghost btn-sm">Save</button>
                   <button id="btnSQLExportCSV" class="btn btn-secondary btn-sm hidden">Export CSV</button>
                   <button id="btnSQLExportJSON" class="btn btn-secondary btn-sm hidden">Export JSON</button>
+                  <button id="btnExplainSQL" class="btn btn-secondary btn-sm">Explain</button>
                   <button id="btnRunSQL" class="btn btn-primary btn-sm">Run Query (Ctrl+Enter)</button>
                 </div>
               </div>
-              <textarea id="sqlInput" class="sql-textarea" rows="6" placeholder="SELECT * FROM users LIMIT 25;"></textarea>
+              <div class="sql-editor-wrap">
+                <textarea id="sqlInput" class="sql-textarea" rows="6" spellcheck="false" placeholder="SELECT * FROM users LIMIT 25;   (Ctrl+Space for autocomplete)"></textarea>
+                <div id="sqlAutocomplete" class="sql-autocomplete hidden"></div>
+              </div>
+              <div id="explainWarnings" class="explain-warnings hidden"></div>
               <div class="sql-status-bar">
                 <div id="sqlStatus" class="muted">Ready</div>
                 <div id="sqlHistoryChips" class="sql-history-chips"></div>
@@ -286,6 +335,47 @@
                 <tbody id="sqlResultBody"></tbody>
               </table>
             </div>
+          </div>
+        </section>
+
+        <!-- QUERIES LOGGER VIEW -->
+        <section id="viewQueries" class="view-section hidden">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <div class="model-heading">
+                <h1>Live Query Inspector</h1>
+                <span id="queryLogSummary" class="table-slug">0 queries</span>
+              </div>
+              <select id="queryLogFilter" class="toolbar-select">
+                <option value="all">All queries</option>
+                <option value="slow">Slow only</option>
+                <option value="errors">Errors only</option>
+              </select>
+              <div class="search-box toolbar-search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input type="text" id="queryLogSearch" placeholder="Filter SQL..." autocomplete="off" />
+              </div>
+            </div>
+            <div class="toolbar-right">
+              <label class="null-toggle"><input type="checkbox" id="queryAutoRefresh" /> Live (2s)</label>
+              <button id="btnRefreshLogs" class="btn btn-secondary btn-sm">Refresh</button>
+              <button id="btnClearLogs" class="btn btn-ghost btn-sm">Clear</button>
+            </div>
+          </div>
+          <div class="grid-wrapper">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width:90px;">Time</th>
+                  <th style="width:85px;">DB</th>
+                  <th style="width:95px;">Duration</th>
+                  <th style="width:70px;">Rows</th>
+                  <th>SQL</th>
+                  <th style="width:120px;text-align:right;">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="queryLogBody"></tbody>
+            </table>
           </div>
         </section>
       </main>
@@ -350,6 +440,52 @@
     <div class="cmd-card">
       <input type="text" id="cmdInput" class="cmd-input" placeholder="Jump to table, tab, or action..." autocomplete="off" />
       <div id="cmdList" class="cmd-list"></div>
+    </div>
+  </div>
+
+  <!-- Bulk Edit Modal -->
+  <div id="bulkEditBackdrop" class="modal-backdrop hidden">
+    <div class="modal-card" style="width:440px;">
+      <div class="modal-header">
+        <h2 id="bulkEditTitle">Bulk Edit Records</h2>
+        <button id="btnCloseBulkEdit" class="icon-btn">&times;</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="form-field">
+          <label class="form-label">Column to update</label>
+          <select id="bulkEditCol" class="form-input"></select>
+        </div>
+        <div class="form-field">
+          <div class="form-label-row">
+            <label class="form-label">New value</label>
+            <label class="null-toggle"><input type="checkbox" id="bulkEditNull" /> Set NULL</label>
+          </div>
+          <input type="text" id="bulkEditVal" class="form-input" placeholder="Enter new value..." />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelBulkEdit" class="btn btn-secondary">Cancel</button>
+        <button id="btnApplyBulkEdit" class="btn btn-primary">Apply to Selected</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal (?) -->
+  <div id="shortcutsBackdrop" class="modal-backdrop hidden">
+    <div class="modal-card" style="width:440px;">
+      <div class="modal-header">
+        <h2>Keyboard Shortcuts</h2>
+        <button id="btnCloseShortcuts" class="icon-btn">&times;</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;">
+        <div style="display:flex;justify-content:space-between;"><span>Command Palette</span><kbd class="kbd">Ctrl+K</kbd></div>
+        <div style="display:flex;justify-content:space-between;"><span>Focus Record Search</span><kbd class="kbd">/</kbd></div>
+        <div style="display:flex;justify-content:space-between;"><span>Add New Record</span><kbd class="kbd">n</kbd></div>
+        <div style="display:flex;justify-content:space-between;"><span>Reload Current Table</span><kbd class="kbd">r</kbd></div>
+        <div style="display:flex;justify-content:space-between;"><span>Switch Tabs (Overview..Queries)</span><kbd class="kbd">1 – 6</kbd></div>
+        <div style="display:flex;justify-content:space-between;"><span>Run SQL Query</span><kbd class="kbd">Ctrl+Enter</kbd></div>
+        <div style="display:flex;justify-content:space-between;"><span>Close Modal / Popover</span><kbd class="kbd">Esc</kbd></div>
+      </div>
     </div>
   </div>
 

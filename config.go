@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v2"
+	"gorm.io/gorm"
 )
 
 const Version = "0.1.0"
@@ -27,6 +28,30 @@ type Config struct {
 
 	// ExcludeTables is a list of table names to hide from Studio (e.g. "schema_migrations").
 	ExcludeTables []string
+
+	// ReadOnlyTables marks specific tables as read-only even when global ReadOnly is false
+	// (e.g. []string{"audit_logs", "payments"}).
+	ReadOnlyTables []string
+
+	// HiddenColumns completely omits specific columns per table from schema and API responses
+	// (e.g. map[string][]string{"users": {"two_factor_secret"}}).
+	HiddenColumns map[string][]string
+
+	// Databases registers additional named GORM databases for the Multi-DB Switcher
+	// (e.g. map[string]*gorm.DB{"analytics": analyticsDB, "replica": replicaDB}).
+	Databases map[string]*gorm.DB
+
+	// DefaultDBName customizes the label of the primary *gorm.DB when using Multi-DB.
+	// Default: "default"
+	DefaultDBName string
+
+	// EnableQueryLog attaches a lightweight GORM logger wrapper to capture live queries
+	// for the Queries / Slow Query Inspector tab. Defaults to true.
+	EnableQueryLog *bool
+
+	// SlowQueryThresholdMs sets the millisecond threshold for highlighting slow queries.
+	// Default: 100
+	SlowQueryThresholdMs int64
 
 	// ReadOnly disables all write operations (create, update, delete, bulk delete)
 	// and restricts the SQL console to read-only SELECT/PRAGMA/EXPLAIN/SHOW queries.
@@ -98,6 +123,16 @@ func (c Config) withDefaults() Config {
 	if c.Enabled == nil {
 		t := true
 		c.Enabled = &t
+	}
+	if c.EnableQueryLog == nil {
+		t := true
+		c.EnableQueryLog = &t
+	}
+	if c.DefaultDBName == "" {
+		c.DefaultDBName = "default"
+	}
+	if c.SlowQueryThresholdMs <= 0 {
+		c.SlowQueryThresholdMs = 100
 	}
 	if c.Title == "" {
 		c.Title = "GORM Studio"

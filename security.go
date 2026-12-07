@@ -92,6 +92,21 @@ func TokenAuth(token string) fiber.Handler {
 	}
 }
 
+// recoverMiddleware ensures an unexpected panic inside a DB driver never drops
+// the TCP connection (which would appear as "Failed to fetch" in the browser).
+func recoverMiddleware() fiber.Handler {
+	return func(c *fiber.Ctx) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = c.Status(fiber.StatusInternalServerError).JSON(APIError{
+					Error: "internal studio error",
+				})
+			}
+		}()
+		return c.Next()
+	}
+}
+
 // securityHeadersMiddleware sets strict defensive HTTP headers on all Studio routes.
 func securityHeadersMiddleware() fiber.Handler {
 	return func(c *fiber.Ctx) error {
@@ -99,7 +114,7 @@ func securityHeadersMiddleware() fiber.Handler {
 		c.Set("X-Content-Type-Options", "nosniff")
 		c.Set("Referrer-Policy", "no-referrer")
 		c.Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		c.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
+		c.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self'")
 		return c.Next()
 	}
 }
