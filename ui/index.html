@@ -60,6 +60,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           Queries
         </button>
+        <button class="tab-btn" data-tab="audit" id="tabAudit">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          Audit
+        </button>
       </nav>
 
       <div class="topbar-right">
@@ -112,18 +116,26 @@
         <!-- OVERVIEW VIEW -->
         <section id="viewOverview" class="view-section hidden">
           <div class="schema-container">
-            <div class="schema-header">
-              <h1>Database Overview</h1>
-              <p id="overviewSubtitle" class="muted">Live telemetry & table distribution</p>
+            <div class="schema-header" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+              <div>
+                <h1>Database Overview</h1>
+                <p id="overviewSubtitle" class="muted">Live telemetry & table distribution</p>
+              </div>
+              <button id="btnExportAllSQL" class="btn btn-secondary btn-sm">Full DB Backup (.sql)</button>
             </div>
             <div id="overviewCards" class="stats-cards-grid"></div>
             <h3 class="section-subtitle">Tables by Row Count</h3>
             <div id="overviewTableBars" class="overview-bars"></div>
+            <div id="schemaDiffSection" class="relations-section hidden">
+              <h3 class="section-subtitle">GORM Schema Diff (Struct vs DB)</h3>
+              <div id="schemaDiffList" class="overview-bars"></div>
+            </div>
           </div>
         </section>
 
         <!-- DATA VIEW -->
         <section id="viewData" class="view-section">
+          <div id="workspaceTabs" class="workspace-tabs hidden"></div>
           <div class="toolbar">
             <div class="toolbar-left">
               <div class="model-heading">
@@ -163,6 +175,7 @@
                 Delete (<span id="selectedCount">0</span>)
               </button>
               <button id="btnImportModal" class="btn btn-secondary">Import</button>
+              <button id="btnSeedModal" class="btn btn-secondary" title="Generate mock data">Seed</button>
               <div class="dropdown">
                 <button id="btnExportMenu" class="btn btn-secondary">Export</button>
                 <div id="exportDropdown" class="dropdown-menu dropdown-right hidden">
@@ -170,6 +183,7 @@
                   <button class="dropdown-item" data-export="json">Export as JSON (.json)</button>
                   <button class="dropdown-item" data-export="sql">Export SQL Dump (.sql)</button>
                   <button class="dropdown-item" data-export="go">Export Go Seeder (.go)</button>
+                  <button class="dropdown-item" data-export="md">Export Markdown (.md)</button>
                 </div>
               </div>
               <button id="btnReloadRecords" class="btn btn-secondary" title="Reload records">Reload</button>
@@ -286,6 +300,7 @@
               </div>
             </div>
             <div class="toolbar-right">
+              <button id="btnERDExportMermaid" class="btn btn-secondary btn-sm">Mermaid</button>
               <button id="btnERDExportSVG" class="btn btn-secondary btn-sm">Export SVG</button>
               <button id="btnERDZoomOut" class="btn btn-secondary btn-sm">-</button>
               <span id="erdZoomLabel" class="muted" style="min-width:44px;text-align:center;">100%</span>
@@ -305,6 +320,7 @@
         <section id="viewSQL" class="view-section hidden">
           <div class="sql-container">
             <div class="sql-editor-card">
+              <div id="sqlTabsBar" class="sql-tabs-bar"></div>
               <div class="sql-editor-header">
                 <span class="sql-title">SQL Console</span>
                 <div class="sql-editor-actions">
@@ -319,9 +335,10 @@
                 </div>
               </div>
               <div class="sql-editor-wrap">
-                <textarea id="sqlInput" class="sql-textarea" rows="6" spellcheck="false" placeholder="SELECT * FROM users LIMIT 25;   (Ctrl+Space for autocomplete)"></textarea>
+                <textarea id="sqlInput" class="sql-textarea" rows="6" spellcheck="false" placeholder="SELECT * FROM users WHERE age > :min_age LIMIT 25;   (Ctrl+Space for autocomplete)"></textarea>
                 <div id="sqlAutocomplete" class="sql-autocomplete hidden"></div>
               </div>
+              <div id="sqlParamsBar" class="sql-params-bar hidden"></div>
               <div id="explainWarnings" class="explain-warnings hidden"></div>
               <div class="sql-status-bar">
                 <div id="sqlStatus" class="muted">Ready</div>
@@ -362,6 +379,7 @@
               <button id="btnClearLogs" class="btn btn-ghost btn-sm">Clear</button>
             </div>
           </div>
+          <div id="nPlusOneBanner" class="explain-warnings hidden"></div>
           <div class="grid-wrapper">
             <table class="data-table">
               <thead>
@@ -375,6 +393,36 @@
                 </tr>
               </thead>
               <tbody id="queryLogBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- AUDIT LOG VIEW -->
+        <section id="viewAudit" class="view-section hidden">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <div class="model-heading">
+                <h1>Audit Log</h1>
+                <span id="auditSummary" class="table-slug">0 events</span>
+              </div>
+            </div>
+            <div class="toolbar-right">
+              <button id="btnRefreshAudit" class="btn btn-secondary btn-sm">Refresh</button>
+              <button id="btnClearAudit" class="btn btn-ghost btn-sm">Clear</button>
+            </div>
+          </div>
+          <div class="grid-wrapper">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width:110px;">Time</th>
+                  <th style="width:110px;">IP</th>
+                  <th style="width:110px;">Action</th>
+                  <th style="width:140px;">Table</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="auditLogBody"></tbody>
             </table>
           </div>
         </section>
@@ -488,6 +536,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Right-Click Cell Context Menu -->
+  <div id="cellContextMenu" class="context-menu hidden"></div>
 
   <!-- Floating Smart Cell Picker Popover -->
   <div id="cellPopover" class="cell-popover hidden"></div>

@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"os"
 	"time"
 
 	gormstudio "github.com/Araryarch67/gorm-studio-fiber"
@@ -72,8 +73,12 @@ func main() {
 		Models: []any{&User{}, &Post{}, &Comment{}},
 	})
 
-	log.Println("GORM Studio running at http://localhost:3000/studio")
-	log.Fatal(app.Listen(":3000"))
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "3000"
+	}
+	log.Printf("GORM Studio running at http://localhost:%s/studio", port)
+	log.Fatal(app.Listen(":" + port))
 }
 
 func seedDemoData(db *gorm.DB) {

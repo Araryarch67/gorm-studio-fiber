@@ -527,7 +527,13 @@ func TestAdvancedFeaturesMultiDBPermissionsBulkExplainStructStatsLogs(t *testing
 		t.Fatalf("clear logs status = %d", resp.StatusCode)
 	}
 
-	// 10. View DDL & Truncate Table
+	// 10. Relation Records (users #1 -> Posts)
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/records/1/relations/Posts", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "Hello Fiber") {
+		t.Fatalf("relation records failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// 11. View DDL & Truncate Table
 	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/ddl", nil, nil)
 	if resp.StatusCode != 200 || !strings.Contains(strings.ToUpper(string(body)), "CREATE TABLE") {
 		t.Fatalf("ddl failed: %d %s", resp.StatusCode, string(body))
@@ -550,5 +556,53 @@ func TestAdvancedFeaturesMultiDBPermissionsBulkExplainStructStatsLogs(t *testing
 	resp, _ = doReq(t, app, http.MethodGet, "/studio/api/models/users/column-stats?column=age", nil, nil)
 	if resp.StatusCode != 200 {
 		t.Fatalf("empty table column-stats failed: %d", resp.StatusCode)
+	}
+
+	// 11. Mock Seeder (re-populates truncated users table!)
+	resp, body = doReq(t, app, http.MethodPost, "/studio/api/models/users/seed", map[string]any{"count": 5}, nil)
+	if resp.StatusCode != 201 || !strings.Contains(string(body), `"inserted":5`) {
+		t.Fatalf("seed failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// 12. Distinct Values, Schema Diff, Markdown Export, Full DB Backup & Audit Log
+	resp, _ = doReq(t, app, http.MethodGet, "/studio/api/models/users/distinct?column=name", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("distinct failed: %d", resp.StatusCode)
+	}
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/schema-diff", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"inSync":true`) {
+		t.Fatalf("schema-diff failed: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/models/users/export?format=md", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "| ---") {
+		t.Fatalf("markdown export failed: %d", resp.StatusCode)
+	}
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/export-all", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "CREATE TABLE") {
+		t.Fatalf("export-all failed: %d", resp.StatusCode)
+	}
+	resp, body = doReq(t, app, http.MethodGet, "/studio/api/audit", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "seed") {
+		t.Fatalf("audit log failed: %d %s", resp.StatusCode, string(body))
+	}
+}
+
+func TestSessionAuthLoginFlow(t *testing.T) {
+	db := setupTestDB(t)
+	app := fiber.New()
+	gormstudio.MustMount(app, db, gormstudio.Config{
+		Middlewares: []fiber.Handler{gormstudio.SessionAuth("admin", "pass123", "test-secret")},
+	})
+
+	// Unauthenticated HTML returns login form
+	resp, body := doReq(t, app, http.MethodGet, "/studio", nil, nil)
+	if resp.StatusCode != 401 || !strings.Contains(string(body), "Sign In") {
+		t.Fatalf("expected 401 login page, got %d", resp.StatusCode)
+	}
+
+	// Unauthenticated API returns 401 JSON
+	resp, _ = doReq(t, app, http.MethodGet, "/studio/api/info", nil, nil)
+	if resp.StatusCode != 401 {
+		t.Fatalf("expected 401 API, got %d", resp.StatusCode)
 	}
 }

@@ -678,6 +678,8 @@ func (s *Studio) exportRecords(table string, req RecordsRequest, format string) 
 		return s.formatSQLDump(model.TableName, cols, records), "application/sql; charset=utf-8", nil
 	case "go":
 		return s.formatGoSeeder(model, cols, records), "text/plain; charset=utf-8", nil
+	case "md", "markdown":
+		return formatMarkdownTable(cols, records), "text/markdown; charset=utf-8", nil
 	}
 
 	var buf bytes.Buffer
@@ -1160,6 +1162,184 @@ func (s *Studio) formatGoSeeder(model *ModelInfo, cols []string, records []map[s
 	b.WriteString("}\n")
 	b.WriteString("db.Create(&seeds)\n")
 	return []byte(b.String())
+}
+
+func formatMarkdownTable(cols []string, records []map[string]any) []byte {
+	var b strings.Builder
+	b.WriteString("| " + strings.Join(cols, " | ") + " |\n")
+	seps := make([]string, len(cols))
+	for i := range cols {
+		seps[i] = "---"
+	}
+	b.WriteString("| " + strings.Join(seps, " | ") + " |\n")
+	for _, rec := range records {
+		cells := make([]string, len(cols))
+		for i, c := range cols {
+			if rec[c] == nil {
+				cells[i] = "`NULL`"
+			} else {
+				cells[i] = strings.ReplaceAll(strings.ReplaceAll(fmt.Sprint(rec[c]), "|", "\\|"), "\n", " ")
+			}
+		}
+		b.WriteString("| " + strings.Join(cells, " | ") + " |\n")
+	}
+	return []byte(b.String())
+}
+
+func (s *Studio) exportAllSQL() ([]byte, error) {
+	models := s.getModelsWithCounts()
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("-- GORM Studio Full Database Backup (%s)\n", time.Now().UTC().Format(time.RFC3339)))
+	b.WriteString(fmt.Sprintf("-- Dialect: %s | Tables: %d\n\n", s.dialectName(), len(models)))
+
+	for _, m := range models {
+		if ddl, err := s.generateDDL(m.TableName); err == nil {
+			b.WriteString(ddl + "\n")
+		}
+		if dump, _, err := s.exportRecords(m.TableName, RecordsRequest{Page: 1, PageSize: 10000}, "sql"); err == nil {
+			b.Write(dump)
+			b.WriteString("\n")
+		}
+	}
+	return []byte(b.String()), nil
+}
+
+func (s *Studio) distinctValues(table, colName string) ([]any, error) {
+	model, err := s.getModel(table)
+	if err != nil {
+		return nil, err
+	}
+	found := false
+	for _, c := range model.Columns {
+		if c.Name == colName {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("column %q not found", colName)
+	}
+	if s.maskedCols[strings.ToLower(colName)] {
+		return []any{}, nil
+	}
+	q := fmt.Sprintf("SELECT DISTINCT %s FROM %s WHERE %s IS NOT NULL ORDER BY %s ASC LIMIT 30",
+		s.quoteIdent(colName), s.quoteIdent(model.TableName), s.quoteIdent(colName), s.quoteIdent(colName))
+	rows, err := s.session().Raw(q).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]any, 0)
+	for rows.Next() {
+		var v any
+		if rows.Scan(&v) == nil && v != nil {
+			if bs, ok := v.([]byte); ok {
+				v = string(bs)
+			}
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
+func (s *Studio) getRelationRecords(table, id, relName string) (*RecordsResponse, error) {
+	model, err := s.getModel(table)
+	if err != nil {
+		return nil, err
+	}
+	var targetRel *RelationInfo
+	for i := range model.Relations {
+		if strings.EqualFold(model.Relations[i].Name, relName) {
+			targetRel = &model.Relations[i]
+			break
+		}
+	}
+	if targetRel == nil {
+		return nil, fmt.Errorf("relation %q not found on %q", relName, table)
+	}
+
+	rec, err := s.getRecord(table, id)
+	if err != nil {
+		return nil, err
+	}
+
+	var filterCol string
+	var filterVal any
+
+	switch targetRel.Type {
+	case "belongs_to":
+		filterCol = targetRel.ReferenceField
+		if filterCol == "" {
+			filterCol = "id"
+		}
+		filterVal = rec[targetRel.ForeignKey]
+	case "has_many", "has_one":
+		filterCol = targetRel.ForeignKey
+		ref := targetRel.ReferenceField
+		if ref == "" {
+			ref = model.PrimaryKey
+		}
+		filterVal = rec[ref]
+	default:
+		return nil, fmt.Errorf("relation type %q not supported for inline preview", targetRel.Type)
+	}
+
+	if filterVal == nil {
+		return &RecordsResponse{Table: targetRel.TargetTable, Records: []map[string]any{}, Page: 1, PageSize: 25, TotalPages: 1}, nil
+	}
+
+	return s.listRecords(targetRel.TargetTable, RecordsRequest{
+		Page:     1,
+		PageSize: 50,
+		Filters:  []FilterCondition{{Column: filterCol, Operator: "eq", Value: fmt.Sprint(filterVal)}},
+	})
+}
+
+func (s *Studio) schemaDiff() []SchemaDiffEntry {
+	out := make([]SchemaDiffEntry, 0)
+	for _, m := range s.cfg.Models {
+		if m == nil {
+			continue
+		}
+		stmt := &gorm.Statement{DB: s.db}
+		if err := stmt.Parse(m); err != nil || stmt.Schema == nil {
+			continue
+		}
+		sch := stmt.Schema
+		structCols := make(map[string]bool)
+		for _, f := range sch.Fields {
+			if f.DBName != "" {
+				structCols[strings.ToLower(f.DBName)] = true
+			}
+		}
+		dbCols := make(map[string]bool)
+		if colTypes, err := s.db.Migrator().ColumnTypes(sch.Table); err == nil {
+			for _, ct := range colTypes {
+				dbCols[strings.ToLower(ct.Name())] = true
+			}
+		}
+
+		missing := make([]string, 0)
+		for c := range structCols {
+			if !dbCols[c] {
+				missing = append(missing, c)
+			}
+		}
+		extra := make([]string, 0)
+		for c := range dbCols {
+			if !structCols[c] {
+				extra = append(extra, c)
+			}
+		}
+		out = append(out, SchemaDiffEntry{
+			Model:       sch.Name,
+			TableName:   sch.Table,
+			MissingInDB: missing,
+			ExtraInDB:   extra,
+			InSync:      len(missing) == 0 && len(extra) == 0,
+		})
+	}
+	return out
 }
 
 func (s *Studio) stripHiddenColumns(table string, records []map[string]any) {

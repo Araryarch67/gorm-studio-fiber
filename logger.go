@@ -24,12 +24,13 @@ type QueryLogEntry struct {
 
 // QueryLogsResponse is returned by GET /api/logs.
 type QueryLogsResponse struct {
-	Entries       []QueryLogEntry `json:"entries"`
-	Total         int             `json:"total"`
-	SlowCount     int             `json:"slowCount"`
-	ErrorCount    int             `json:"errorCount"`
-	AvgDurationMs float64         `json:"avgDurationMs"`
-	SlowThreshold int64           `json:"slowThresholdMs"`
+	Entries          []QueryLogEntry `json:"entries"`
+	Total            int             `json:"total"`
+	SlowCount        int             `json:"slowCount"`
+	ErrorCount       int             `json:"errorCount"`
+	AvgDurationMs    float64         `json:"avgDurationMs"`
+	SlowThreshold    int64           `json:"slowThresholdMs"`
+	NPlusOneWarnings []string        `json:"nPlusOneWarnings"`
 }
 
 // QueryLogStore is a thread-safe ring buffer of captured GORM queries.
@@ -112,14 +113,99 @@ func (q *QueryLogStore) Snapshot() QueryLogsResponse {
 		avg = totalMs / float64(n)
 	}
 
+	// Detect N+1 bursts (same normalized SQL repeated >= 4 times within 2 seconds)
+	nPlusOne := detectNPlusOne(out)
+
 	return QueryLogsResponse{
-		Entries:       out,
-		Total:         n,
-		SlowCount:     slowCount,
-		ErrorCount:    errCount,
-		AvgDurationMs: avg,
-		SlowThreshold: q.slowThreshold.Milliseconds(),
+		Entries:          out,
+		Total:            n,
+		SlowCount:        slowCount,
+		ErrorCount:       errCount,
+		AvgDurationMs:    avg,
+		SlowThreshold:    q.slowThreshold.Milliseconds(),
+		NPlusOneWarnings: nPlusOne,
 	}
+}
+
+func detectNPlusOne(entries []QueryLogEntry) []string {
+	type bucket struct {
+		count int
+		first time.Time
+		last  time.Time
+	}
+	buckets := make(map[string]*bucket)
+	for _, e := range entries {
+		norm := normalizeSQLPattern(e.SQL)
+		if norm == "" {
+			continue
+		}
+		b, ok := buckets[norm]
+		if !ok {
+			buckets[norm] = &bucket{count: 1, first: e.Timestamp, last: e.Timestamp}
+		} else {
+			b.count++
+			if e.Timestamp.Before(b.first) {
+				b.first = e.Timestamp
+			}
+			if e.Timestamp.After(b.last) {
+				b.last = e.Timestamp
+			}
+		}
+	}
+	warnings := make([]string, 0)
+	for pattern, b := range buckets {
+		if b.count >= 4 && b.last.Sub(b.first) <= 2*time.Second {
+			if len(pattern) > 90 {
+				pattern = pattern[:90] + "..."
+			}
+			warnings = append(warnings, "Possible N+1 ("+strconvItoa(b.count)+"x in <2s): "+pattern)
+		}
+	}
+	return warnings
+}
+
+func normalizeSQLPattern(sql string) string {
+	if len(sql) < 12 {
+		return ""
+	}
+	// Replace numeric literals and quoted strings with '?'
+	var b []byte
+	inSingle := false
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if ch == '\'' {
+			if !inSingle {
+				b = append(b, '?')
+			}
+			inSingle = !inSingle
+			continue
+		}
+		if inSingle {
+			continue
+		}
+		if ch >= '0' && ch <= '9' {
+			if len(b) == 0 || b[len(b)-1] != '?' {
+				b = append(b, '?')
+			}
+			continue
+		}
+		b = append(b, ch)
+	}
+	return string(b)
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
 }
 
 func (q *QueryLogStore) Clear() {

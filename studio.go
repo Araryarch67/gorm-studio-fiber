@@ -25,6 +25,7 @@ type Studio struct {
 	readOnlyTables map[string]bool
 	hiddenCols     map[string]map[string]bool
 	queryLogs      *QueryLogStore
+	auditLogs      *AuditLogStore
 	peers          map[string]*Studio
 	dbOrder        []string
 }
@@ -42,8 +43,9 @@ func New(db *gorm.DB, cfg ...Config) (*Studio, error) {
 	c = c.withDefaults()
 
 	logStore := newQueryLogStore(200, time.Duration(c.SlowQueryThresholdMs)*time.Millisecond)
+	auditStore := newAuditLogStore(300)
 
-	root, err := newSingleStudio(db, c.DefaultDBName, c, logStore)
+	root, err := newSingleStudio(db, c.DefaultDBName, c, logStore, auditStore)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +69,7 @@ func New(db *gorm.DB, cfg ...Config) (*Studio, error) {
 			}
 			peerCfg := c
 			peerCfg.Models = nil // Auto-discover extra databases' own tables
-			peer, err := newSingleStudio(extraDB, name, peerCfg, logStore)
+			peer, err := newSingleStudio(extraDB, name, peerCfg, logStore, auditStore)
 			if err != nil {
 				return nil, err
 			}
@@ -84,7 +86,7 @@ func New(db *gorm.DB, cfg ...Config) (*Studio, error) {
 	return root, nil
 }
 
-func newSingleStudio(db *gorm.DB, dbName string, c Config, logStore *QueryLogStore) (*Studio, error) {
+func newSingleStudio(db *gorm.DB, dbName string, c Config, logStore *QueryLogStore, auditStore *AuditLogStore) (*Studio, error) {
 	excluded := make(map[string]bool, len(c.ExcludeTables))
 	for _, t := range c.ExcludeTables {
 		excluded[t] = true
@@ -127,6 +129,7 @@ func newSingleStudio(db *gorm.DB, dbName string, c Config, logStore *QueryLogSto
 		readOnlyTables: roTables,
 		hiddenCols:     hidden,
 		queryLogs:      logStore,
+		auditLogs:      auditStore,
 	}
 
 	if !*c.Enabled {
@@ -279,6 +282,52 @@ func (s *Studio) ColumnStats(table, col string) (*ColumnStatsResponse, error) {
 	return s.columnStats(table, col)
 }
 
+// AuditLogs returns recent captured Studio audit events.
+func (s *Studio) AuditLogs() []AuditEvent {
+	if s.auditLogs == nil {
+		return []AuditEvent{}
+	}
+	return s.auditLogs.Snapshot()
+}
+
+// ClearAuditLogs clears the in-memory audit log buffer.
+func (s *Studio) ClearAuditLogs() {
+	if s.auditLogs != nil {
+		s.auditLogs.Clear()
+	}
+}
+
+// RecordAudit stores an audit event in the ring buffer and calls Config.OnAudit if set.
+func (s *Studio) RecordAudit(ev AuditEvent) {
+	if s.auditLogs != nil {
+		s.auditLogs.Add(ev)
+	}
+	if s.cfg.OnAudit != nil {
+		s.cfg.OnAudit(ev)
+	}
+}
+
+// ExportAllSQL dumps DDL + INSERT statements for all tables in the active database.
+func (s *Studio) ExportAllSQL() ([]byte, error) { return s.exportAllSQL() }
+
+// SeedFakeRecords inserts N realistic mock rows into the given table.
+func (s *Studio) SeedFakeRecords(table string, count int) (int, error) {
+	return s.seedFakeRecords(table, count)
+}
+
+// DistinctValues returns up to 30 distinct non-null values for a column.
+func (s *Studio) DistinctValues(table, col string) ([]any, error) {
+	return s.distinctValues(table, col)
+}
+
+// RelationRecords fetches related records for a row via a named GORM relation.
+func (s *Studio) RelationRecords(table, id, relName string) (*RecordsResponse, error) {
+	return s.getRelationRecords(table, id, relName)
+}
+
+// SchemaDiff compares registered GORM structs against actual DB columns.
+func (s *Studio) SchemaDiff() []SchemaDiffEntry { return s.schemaDiff() }
+
 // QueryLogs returns captured GORM query logs.
 func (s *Studio) QueryLogs() QueryLogsResponse {
 	if s.queryLogs == nil {
@@ -358,19 +407,26 @@ func (s *Studio) Register(router fiber.Router) {
 	api := group.Group("/api")
 	api.Get("/info", s.handleInfo)
 	api.Get("/stats", s.handleStats)
+	api.Get("/schema-diff", s.handleSchemaDiff)
+	api.Get("/export-all", s.handleExportAll)
 	api.Get("/logs", s.handleGetLogs)
 	api.Delete("/logs", s.handleClearLogs)
+	api.Get("/audit", s.handleGetAudit)
+	api.Delete("/audit", s.handleClearAudit)
 	api.Post("/refresh", s.handleRefresh)
 	api.Get("/models", s.handleListModels)
 	api.Get("/models/:table/schema", s.handleGetSchema)
 	api.Get("/models/:table/struct", s.handleGetStruct)
 	api.Get("/models/:table/ddl", s.handleGetDDL)
 	api.Post("/models/:table/truncate", s.handleTruncateTable)
+	api.Post("/models/:table/seed", s.handleSeedRecords)
 	api.Get("/models/:table/column-stats", s.handleColumnStats)
+	api.Get("/models/:table/distinct", s.handleDistinctValues)
 	api.Get("/models/:table/records", s.handleListRecords)
 	api.Post("/models/:table/records/bulk-delete", s.handleBulkDelete)
 	api.Post("/models/:table/records/bulk-update", s.handleBulkUpdate)
 	api.Post("/models/:table/records/:id/restore", s.handleRestoreRecord)
+	api.Get("/models/:table/records/:id/relations/:rel", s.handleGetRelationRecords)
 	api.Get("/models/:table/records/:id", s.handleGetRecord)
 	api.Post("/models/:table/records", s.handleCreateRecord)
 	api.Put("/models/:table/records/:id", s.handleUpdateRecord)

@@ -65,6 +65,67 @@ func (s *Studio) handleClearLogs(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"cleared": true})
 }
 
+func (s *Studio) handleGetAudit(c *fiber.Ctx) error {
+	return c.JSON(fiber.Map{"entries": s.AuditLogs()})
+}
+
+func (s *Studio) handleClearAudit(c *fiber.Ctx) error {
+	s.ClearAuditLogs()
+	return c.JSON(fiber.Map{"cleared": true})
+}
+
+func (s *Studio) handleSchemaDiff(c *fiber.Ctx) error {
+	return c.JSON(fiber.Map{"diffs": s.target(c).SchemaDiff()})
+}
+
+func (s *Studio) handleExportAll(c *fiber.Ctx) error {
+	t := s.target(c)
+	data, err := t.ExportAllSQL()
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(APIError{Error: err.Error()})
+	}
+	c.Set(fiber.HeaderContentType, "application/sql; charset=utf-8")
+	c.Set(fiber.HeaderContentDisposition, fmt.Sprintf(`attachment; filename="%s_backup.sql"`, t.dbName))
+	return c.Send(data)
+}
+
+func (s *Studio) handleSeedRecords(c *fiber.Ctx) error {
+	t := s.target(c)
+	table := decodeParam(c.Params("table"))
+	if t.isTableReadOnly(table) {
+		return c.Status(fiber.StatusForbidden).JSON(APIError{Error: "table is read-only"})
+	}
+	var req SeedRequest
+	_ = c.BodyParser(&req)
+	inserted, err := t.SeedFakeRecords(table, req.Count)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
+	s.emitAudit(c, "seed", table, fmt.Sprintf("inserted=%d", inserted))
+	return c.Status(fiber.StatusCreated).JSON(ImportResponse{Inserted: inserted})
+}
+
+func (s *Studio) handleDistinctValues(c *fiber.Ctx) error {
+	table := decodeParam(c.Params("table"))
+	col := c.Query("column")
+	vals, err := s.target(c).DistinctValues(table, col)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
+	return c.JSON(fiber.Map{"values": vals})
+}
+
+func (s *Studio) handleGetRelationRecords(c *fiber.Ctx) error {
+	table := decodeParam(c.Params("table"))
+	id := decodeParam(c.Params("id"))
+	rel := decodeParam(c.Params("rel"))
+	resp, err := s.target(c).RelationRecords(table, id, rel)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(APIError{Error: err.Error()})
+	}
+	return c.JSON(resp)
+}
+
 func (s *Studio) handleRefresh(c *fiber.Ctx) error {
 	t := s.target(c)
 	if err := t.RefreshSchema(); err != nil {
@@ -310,8 +371,10 @@ func (s *Studio) handleExportRecords(c *fiber.Ctx) error {
 
 	ext := "csv"
 	switch format {
-	case "json", "sql", "go":
+	case "json", "sql", "go", "md":
 		ext = format
+	case "markdown":
+		ext = "md"
 	}
 	c.Set(fiber.HeaderContentType, contentType)
 	c.Set(fiber.HeaderContentDisposition, fmt.Sprintf(`attachment; filename="%s.%s"`, table, ext))
@@ -356,10 +419,7 @@ func (s *Studio) handleExplainSQL(c *fiber.Ctx) error {
 }
 
 func (s *Studio) emitAudit(c *fiber.Ctx, action, table, detail string) {
-	if s.cfg.OnAudit == nil {
-		return
-	}
-	s.cfg.OnAudit(AuditEvent{
+	s.RecordAudit(AuditEvent{
 		Timestamp: time.Now().UTC(),
 		IP:        c.IP(),
 		Method:    c.Method(),

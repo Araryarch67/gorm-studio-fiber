@@ -129,6 +129,20 @@ type ColumnStatsResponse struct {
 	TopValues     []TopValueBucket `json:"topValues"`
 }
 
+// SeedRequest is the payload for POST /api/models/:table/seed.
+type SeedRequest struct {
+	Count int `json:"count"`
+}
+
+// SchemaDiffEntry reports differences between a registered GORM struct and the actual DB table.
+type SchemaDiffEntry struct {
+	Model          string   `json:"model"`
+	TableName      string   `json:"tableName"`
+	MissingInDB    []string `json:"missingInDB"`
+	ExtraInDB      []string `json:"extraInDB"`
+	InSync         bool     `json:"inSync"`
+}
+
 // TopValueBucket represents a value and its occurrence count.
 type TopValueBucket struct {
 	Value any   `json:"value"`

@@ -28,6 +28,11 @@
     sqlHistory: [],
     erdZoom: 1,
     erdPositions: {},
+    erdFocusedTable: null,
+    openTabs: [],
+    sqlTabs: [{ id: 1, name: 'Query 1', sql: '' }],
+    activeSQLTabId: 1,
+    sqlParams: {},
   };
 
   const $ = (id) => document.getElementById(id);
@@ -476,6 +481,29 @@
       });
     }
 
+    // Smart Distinct / Enum suggestions for string columns
+    if (col.dataType === 'string' && !isLong) {
+      api(`/models/${encodeURIComponent(state.currentTable)}/distinct?column=${encodeURIComponent(col.name)}`)
+        .then((res) => {
+          const vals = (res.values || []).slice(0, 8);
+          if (vals.length > 0 && vals.length <= 8 && !pop.classList.contains('hidden')) {
+            const chips = document.createElement('div');
+            chips.className = 'preset-chips';
+            vals.forEach((v) => {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'preset-chip';
+              btn.textContent = String(v);
+              btn.addEventListener('click', () => { input.value = String(v); commit(); });
+              chips.appendChild(btn);
+            });
+            pop.querySelector('.popover-footer').before(chips);
+            positionPopover(anchorEl);
+          }
+        })
+        .catch(() => {});
+    }
+
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closePopover();
       if (e.key === 'Enter' && (!isLong || e.ctrlKey || e.metaKey)) {
@@ -686,6 +714,44 @@
     $('bulkEditNull').addEventListener('change', (e) => { $('bulkEditVal').disabled = e.target.checked; });
     $('btnApplyBulkEdit').addEventListener('click', applyBulkEdit);
 
+    // Overview Full DB Backup
+    $('btnExportAllSQL').addEventListener('click', () => {
+      const dbParam = state.activeDB ? `?db=${encodeURIComponent(state.activeDB)}` : '';
+      window.open(`${cfg.apiBase}/export-all${dbParam}`, '_blank');
+    });
+
+    // Seed mock data
+    $('btnSeedModal').addEventListener('click', async () => {
+      if (!state.currentTable) return;
+      const raw = prompt(`How many realistic mock rows to insert into "${state.currentTable}"? (1–500)`, '10');
+      const count = parseInt(raw || '', 10);
+      if (!count || count < 1) return;
+      try {
+        const res = await api(`/models/${encodeURIComponent(state.currentTable)}/seed`, {
+          method: 'POST',
+          body: JSON.stringify({ count }),
+        });
+        toast(`Seeded ${res.inserted} mock row(s)`, { description: state.currentTable });
+        await loadRecords();
+      } catch (err) {
+        toast('Seed failed', { type: 'error', description: err.message });
+      }
+    });
+
+    // Audit Log controls
+    $('btnRefreshAudit').addEventListener('click', loadAuditLogs);
+    $('btnClearAudit').addEventListener('click', async () => {
+      await api('/audit', { method: 'DELETE' });
+      loadAuditLogs();
+      toast('Audit log cleared');
+    });
+
+    // ERD Export Mermaid
+    $('btnERDExportMermaid').addEventListener('click', exportERDMermaid);
+
+    // SQL Multi-Tab init
+    renderSQLTabs();
+
     // Schema Go Struct, DDL & Truncate
     $('btnCopyGoStruct').addEventListener('click', openGoStructModal);
     $('btnViewDDL').addEventListener('click', openDDLModal);
@@ -746,6 +812,7 @@
       $('columnsDropdown').classList.add('hidden');
       $('exportDropdown').classList.add('hidden');
       $('viewsDropdown').classList.add('hidden');
+      $('cellContextMenu').classList.add('hidden');
       const pop = $('cellPopover');
       if (!pop.classList.contains('hidden') && !pop.contains(e.target) && !e.target.closest('.date-picker-trigger') && !e.target.closest('.th-stats-btn')) {
         closePopover();
@@ -999,7 +1066,11 @@
     $('btnSQLExportCSV').addEventListener('click', () => exportSQLResult('csv'));
     $('btnSQLExportJSON').addEventListener('click', () => exportSQLResult('json'));
     $('sqlInput').addEventListener('keydown', handleSQLKeydown);
-    $('sqlInput').addEventListener('input', () => updateSQLAutocomplete(false));
+    $('sqlInput').addEventListener('input', () => {
+      saveActiveSQLTab();
+      syncSQLParams();
+      updateSQLAutocomplete(false);
+    });
     $('sqlInput').addEventListener('blur', () => setTimeout(hideSQLAutocomplete, 140));
 
     // Command Palette
@@ -1064,10 +1135,12 @@
     $('viewERD').classList.toggle('hidden', tab !== 'erd');
     $('viewSQL').classList.toggle('hidden', tab !== 'sql');
     $('viewQueries').classList.toggle('hidden', tab !== 'queries');
+    $('viewAudit').classList.toggle('hidden', tab !== 'audit');
     if (tab === 'overview') loadOverview();
     if (tab === 'schema') renderSchemaView();
     if (tab === 'erd') renderERD();
     if (tab === 'queries') loadQueryLogs();
+    if (tab === 'audit') loadAuditLogs();
   }
 
   function renderSidebar() {
@@ -1124,7 +1197,12 @@
     $('currentTableName').textContent = model.readOnly ? `${model.tableName} · read-only` : model.tableName;
     $('btnAddRecord').classList.toggle('hidden', model.readOnly);
     $('btnImportModal').classList.toggle('hidden', model.readOnly);
+    $('btnSeedModal').classList.toggle('hidden', model.readOnly);
     $('btnTruncateTable').classList.toggle('hidden', model.readOnly);
+
+    // Track in Multi-Tab Workspace
+    if (!state.openTabs.includes(tableName)) state.openTabs.push(tableName);
+    renderWorkspaceTabs();
 
     renderSidebar();
     renderColumnsDropdown();
@@ -1375,6 +1453,12 @@
 
         renderCellContent(td, rec, col, canEdit);
 
+        // Right-click Context Menu
+        td.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          openCellContextMenu(e, rec, col, canEdit, () => renderCellContent(td, rec, col, canEdit));
+        });
+
         if (canEdit && col.dataType !== 'bool') {
           td.addEventListener('dblclick', (e) => {
             e.stopPropagation();
@@ -1402,6 +1486,15 @@
       btnJSON.title = 'Inspect JSON';
       btnJSON.addEventListener('click', () => openJSONModal(rec, pkVal));
       wrap.appendChild(btnJSON);
+
+      if (model.relations && model.relations.length > 0 && hasPK) {
+        const btnRel = document.createElement('button');
+        btnRel.className = 'row-action-btn';
+        btnRel.textContent = 'Rel';
+        btnRel.title = 'Inspect related records';
+        btnRel.addEventListener('click', () => openRelationInspector(rec, pkVal));
+        wrap.appendChild(btnRel);
+      }
 
       if (!readOnly && hasPK) {
         const btnClone = document.createElement('button');
@@ -1504,8 +1597,14 @@
     }
 
     const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
-    td.textContent = str;
-    td.title = canEdit ? `${str}\n(Double-click to edit)` : str;
+    if (/^#[0-9a-fA-F]{6}$/.test(str)) {
+      td.innerHTML = `<span class="color-swatch" style="background:${escapeHtml(str)}"></span><span>${escapeHtml(str)}</span>`;
+    } else if (/^https?:\/\/\S+$/i.test(str)) {
+      td.innerHTML = `<a class="url-pill" href="${escapeHtml(str)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${escapeHtml(str)}</a>`;
+    } else {
+      td.textContent = str;
+    }
+    td.title = canEdit ? `${str}\n(Double-click to edit · Right-click for menu)` : str;
   }
 
   function renderPagination() {
@@ -1588,8 +1687,23 @@
   // =========================================================================
   async function loadOverview() {
     try {
-      const [stats, logs] = await Promise.all([api('/stats'), api('/logs')]);
+      const [stats, logs, diffResp] = await Promise.all([api('/stats'), api('/logs'), api('/schema-diff').catch(() => ({ diffs: [] }))]);
       $('overviewSubtitle').textContent = `${stats.dialect}${stats.database ? ' · ' + stats.database : ''} · Active DB: ${state.activeDB || 'default'}`;
+
+      const diffSection = $('schemaDiffSection');
+      const diffList = $('schemaDiffList');
+      const diffs = diffResp.diffs || [];
+      if (diffs.length > 0) {
+        diffSection.classList.remove('hidden');
+        diffList.innerHTML = diffs.map((d) => `
+          <div class="overview-bar-row" style="cursor:default;">
+            <span class="overview-bar-name">${escapeHtml(d.model)} <span class="muted">(${escapeHtml(d.tableName)})</span></span>
+            <span style="flex:1;font-size:12px;">${d.inSync ? '<span style="color:var(--accent);">In sync with DB</span>' : `${d.missingInDB.length ? 'Missing in DB: ' + escapeHtml(d.missingInDB.join(', ')) : ''} ${d.extraInDB.length ? 'Extra in DB: ' + escapeHtml(d.extraInDB.join(', ')) : ''}`}</span>
+          </div>
+        `).join('');
+      } else {
+        diffSection.classList.add('hidden');
+      }
 
       $('overviewCards').innerHTML = `
         <div class="stat-card"><div class="stat-card-label">Tables</div><div class="stat-card-value">${stats.totalTables}</div><div class="stat-card-sub">${stats.totalColumns} total columns</div></div>
@@ -1908,6 +2022,13 @@
     try {
       const res = await api('/logs');
       $('queryLogSummary').textContent = `${res.total} queries · ${res.slowCount} slow · avg ${res.avgDurationMs.toFixed(1)} ms`;
+      const n1 = $('nPlusOneBanner');
+      if (res.nPlusOneWarnings && res.nPlusOneWarnings.length > 0) {
+        n1.textContent = '⚠ ' + res.nPlusOneWarnings.join(' · ');
+        n1.classList.remove('hidden');
+      } else {
+        n1.classList.add('hidden');
+      }
       const filter = $('queryLogFilter').value;
       const q = ($('queryLogSearch').value || '').toLowerCase();
 
@@ -2094,14 +2215,36 @@
 
       const nullCb = labelRow.querySelector('.null-cb');
       if (nullCb) {
-        nullCb.addEventListener('change', () => { inputEl.disabled = nullCb.checked; });
+        nullCb.addEventListener('change', () => { inputEl.disabled = nullCb.checked; updateEditDiffCount(); });
       }
+      inputEl.addEventListener('input', updateEditDiffCount);
+      inputEl.addEventListener('change', updateEditDiffCount);
 
       form.appendChild(field);
     });
 
+    $('btnSaveRecord').textContent = mode === 'create' ? 'Create' : 'Save';
     $('drawerBackdrop').classList.remove('hidden');
     $('recordDrawer').classList.remove('hidden');
+  }
+
+  function updateEditDiffCount() {
+    if (state.drawerMode !== 'edit' || !state.editingRecord) return;
+    let changed = 0;
+    const form = $('recordForm');
+    state.currentModel.columns.forEach((col) => {
+      if (col.primaryKey) return;
+      const input = form.querySelector(`[name="${CSS.escape(col.name)}"]`);
+      const nullCb = form.querySelector(`.null-cb[data-col="${CSS.escape(col.name)}"]`);
+      if (!input) return;
+      const orig = state.editingRecord[col.name];
+      const isNowNull = nullCb && nullCb.checked;
+      const cur = isNowNull ? null : input.value;
+      const isDiff = (orig === null || orig === undefined) ? cur !== null && cur !== '' : String(orig) !== String(cur);
+      input.classList.toggle('modified', isDiff);
+      if (isDiff) changed++;
+    });
+    $('btnSaveRecord').textContent = changed > 0 ? `Save (${changed} change${changed > 1 ? 's' : ''})` : 'Save';
   }
 
   function closeDrawer() {
@@ -2351,10 +2494,257 @@
         window.addEventListener('mouseup', onUp);
       });
 
+      node.addEventListener('click', () => {
+        state.erdFocusedTable = state.erdFocusedTable === m.tableName ? null : m.tableName;
+        applyERDFocus();
+      });
+
       nodesEl.appendChild(node);
     });
 
-    requestAnimationFrame(drawERDLines);
+    requestAnimationFrame(() => { drawERDLines(); applyERDFocus(); });
+  }
+
+  function applyERDFocus() {
+    const focused = state.erdFocusedTable;
+    const connected = new Set();
+    if (focused) {
+      connected.add(focused);
+      state.models.forEach((m) => {
+        m.columns.forEach((c) => {
+          if (!c.foreignKey) return;
+          const [t] = c.foreignKey.split('.');
+          if (m.tableName === focused) connected.add(t);
+          if (t === focused) connected.add(m.tableName);
+        });
+      });
+    }
+    $('erdNodes').querySelectorAll('.erd-node').forEach((el) => {
+      const tbl = el.dataset.table;
+      el.classList.toggle('focused', focused === tbl);
+      el.classList.toggle('dimmed', !!focused && !connected.has(tbl));
+    });
+  }
+
+  function exportERDMermaid() {
+    let md = 'erDiagram\n';
+    state.models.forEach((m) => {
+      md += `  ${m.tableName} {\n`;
+      m.columns.forEach((c) => {
+        const tag = c.primaryKey ? ' PK' : (c.foreignKey ? ' FK' : '');
+        md += `    ${c.dataType} ${c.name}${tag}\n`;
+      });
+      md += `  }\n`;
+    });
+    state.models.forEach((m) => {
+      m.columns.forEach((c) => {
+        if (!c.foreignKey) return;
+        const [t] = c.foreignKey.split('.');
+        md += `  ${t} ||--o{ ${m.tableName} : "${c.name}"\n`;
+      });
+    });
+    $('jsonModalTitle').textContent = 'ER Diagram — Mermaid.js';
+    $('jsonModalBody').textContent = md;
+    $('jsonModalBackdrop').classList.remove('hidden');
+  }
+
+  // Multi-Tab Workspace
+  function renderWorkspaceTabs() {
+    const bar = $('workspaceTabs');
+    if (state.openTabs.length <= 1) {
+      bar.classList.add('hidden');
+      return;
+    }
+    bar.classList.remove('hidden');
+    bar.innerHTML = '';
+    state.openTabs.forEach((tbl) => {
+      const m = state.models.find((x) => x.tableName === tbl);
+      if (!m) return;
+      const tab = document.createElement('div');
+      tab.className = `ws-tab ${tbl === state.currentTable ? 'active' : ''}`;
+      tab.innerHTML = `<span>${escapeHtml(m.name)}</span><span class="ws-tab-close">&times;</span>`;
+      tab.addEventListener('click', () => selectModel(tbl));
+      tab.querySelector('.ws-tab-close').addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.openTabs = state.openTabs.filter((x) => x !== tbl);
+        if (state.currentTable === tbl && state.openTabs.length > 0) selectModel(state.openTabs[state.openTabs.length - 1]);
+        else renderWorkspaceTabs();
+      });
+      bar.appendChild(tab);
+    });
+  }
+
+  // Right-Click Cell Context Menu
+  function openCellContextMenu(e, rec, col, canEdit, rerender) {
+    const menu = $('cellContextMenu');
+    const val = rec[col.name];
+    const strVal = val === null || val === undefined ? 'NULL' : String(val);
+
+    const items = [
+      { label: 'Copy cell value', fn: () => { navigator.clipboard.writeText(strVal); toast('Copied cell value'); } },
+      { label: `Filter: ${col.name} = value`, fn: () => {
+        state.filters = [{ column: col.name, operator: val === null ? 'is_null' : 'eq', value: strVal }];
+        updateFilterBadge(); state.page = 1; loadRecords();
+      }},
+      { label: `Exclude: ${col.name} != value`, fn: () => {
+        state.filters = [{ column: col.name, operator: val === null ? 'is_not_null' : 'neq', value: strVal }];
+        updateFilterBadge(); state.page = 1; loadRecords();
+      }},
+      { sep: true },
+      { label: 'Copy row as JSON', fn: () => { navigator.clipboard.writeText(JSON.stringify(rec, null, 2)); toast('Copied row JSON'); } },
+      { label: 'Copy as SQL WHERE', fn: () => {
+        const expr = val === null ? `${col.name} IS NULL` : `${col.name} = '${strVal.replace(/'/g, "''")}'`;
+        navigator.clipboard.writeText(`WHERE ${expr}`);
+        toast('Copied SQL WHERE');
+      }},
+    ];
+    if (canEdit && col.nullable && val !== null) {
+      items.push({ sep: true });
+      items.push({ label: 'Set NULL', danger: true, fn: () => saveCellUpdate(rec, col, null, rerender) });
+    }
+
+    menu.innerHTML = '';
+    items.forEach((it) => {
+      if (it.sep) {
+        const s = document.createElement('div');
+        s.className = 'ctx-sep';
+        menu.appendChild(s);
+        return;
+      }
+      const btn = document.createElement('button');
+      btn.className = `ctx-item ${it.danger ? 'danger' : ''}`;
+      btn.textContent = it.label;
+      btn.addEventListener('click', () => { menu.classList.add('hidden'); it.fn(); });
+      menu.appendChild(btn);
+    });
+
+    menu.classList.remove('hidden');
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    menu.style.left = Math.min(e.clientX, window.innerWidth - mw - 10) + 'px';
+    menu.style.top = Math.min(e.clientY, window.innerHeight - mh - 10) + 'px';
+  }
+
+  // Relation Inspector Modal
+  async function openRelationInspector(rec, pkVal) {
+    const rels = state.currentModel.relations || [];
+    if (rels.length === 0) return;
+    const rel = rels[0];
+    try {
+      const res = await api(`/models/${encodeURIComponent(state.currentTable)}/records/${encodeURIComponent(pkVal)}/relations/${encodeURIComponent(rel.name)}`);
+      $('jsonModalTitle').textContent = `${state.currentModel.name} #${pkVal} → ${rel.name} (${res.total} row${res.total === 1 ? '' : 's'})`;
+      $('jsonModalBody').textContent = JSON.stringify(res.records || [], null, 2);
+      $('jsonModalBackdrop').classList.remove('hidden');
+    } catch (err) {
+      toast('Failed to load relation', { type: 'error', description: err.message });
+    }
+  }
+
+  // Audit Log Tab
+  async function loadAuditLogs() {
+    try {
+      const res = await api('/audit');
+      const entries = res.entries || [];
+      $('auditSummary').textContent = `${entries.length} event(s)`;
+      const tbody = $('auditLogBody');
+      tbody.innerHTML = '';
+      if (entries.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:36px;color:var(--text-muted);">No audit events recorded yet</td></tr>';
+        return;
+      }
+      entries.forEach((ev) => {
+        const t = new Date(ev.Timestamp || ev.timestamp);
+        const ts = `${pad2(t.getHours())}:${pad2(t.getMinutes())}:${pad2(t.getSeconds())}`;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${ts}</td>
+          <td>${escapeHtml(ev.IP || ev.ip || '')}</td>
+          <td><span class="badge badge-dialect">${escapeHtml(ev.Action || ev.action || '')}</span></td>
+          <td>${escapeHtml(ev.Table || ev.table || '—')}</td>
+          <td>${escapeHtml(ev.Detail || ev.detail || '')}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      toast('Failed to load audit log', { type: 'error', description: err.message });
+    }
+  }
+
+  // Multi-Tab SQL & Parameterized Variables (:param)
+  function renderSQLTabs() {
+    const bar = $('sqlTabsBar');
+    bar.innerHTML = '';
+    state.sqlTabs.forEach((t) => {
+      const el = document.createElement('div');
+      el.className = `ws-tab ${t.id === state.activeSQLTabId ? 'active' : ''}`;
+      el.innerHTML = `<span>${escapeHtml(t.name)}</span>${state.sqlTabs.length > 1 ? '<span class="ws-tab-close">&times;</span>' : ''}`;
+      el.addEventListener('click', () => {
+        saveActiveSQLTab();
+        state.activeSQLTabId = t.id;
+        $('sqlInput').value = t.sql;
+        renderSQLTabs();
+        syncSQLParams();
+      });
+      const closeBtn = el.querySelector('.ws-tab-close');
+      if (closeBtn) {
+        closeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.sqlTabs = state.sqlTabs.filter((x) => x.id !== t.id);
+          if (state.activeSQLTabId === t.id) {
+            state.activeSQLTabId = state.sqlTabs[0].id;
+            $('sqlInput').value = state.sqlTabs[0].sql;
+          }
+          renderSQLTabs();
+        });
+      }
+      bar.appendChild(el);
+    });
+    const addBtn = document.createElement('button');
+    addBtn.className = 'btn btn-ghost btn-sm';
+    addBtn.textContent = '+';
+    addBtn.title = 'New SQL tab';
+    addBtn.addEventListener('click', () => {
+      saveActiveSQLTab();
+      const nextId = Math.max(0, ...state.sqlTabs.map((x) => x.id)) + 1;
+      state.sqlTabs.push({ id: nextId, name: `Query ${nextId}`, sql: '' });
+      state.activeSQLTabId = nextId;
+      $('sqlInput').value = '';
+      renderSQLTabs();
+      $('sqlInput').focus();
+    });
+    bar.appendChild(addBtn);
+  }
+
+  function saveActiveSQLTab() {
+    const cur = state.sqlTabs.find((x) => x.id === state.activeSQLTabId);
+    if (cur) cur.sql = $('sqlInput').value;
+  }
+
+  function syncSQLParams() {
+    const sql = $('sqlInput').value;
+    const matches = Array.from(new Set((sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) || []).map((m) => m.slice(1))));
+    const bar = $('sqlParamsBar');
+    if (matches.length === 0) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    bar.innerHTML = '<span class="muted">Params:</span>';
+    matches.forEach((p) => {
+      const pill = document.createElement('label');
+      pill.className = 'sql-param-pill';
+      pill.innerHTML = `<span>:${escapeHtml(p)}</span><input type="text" value="${escapeHtml(state.sqlParams[p] || '')}" placeholder="value" />`;
+      pill.querySelector('input').addEventListener('input', (e) => { state.sqlParams[p] = e.target.value; });
+      bar.appendChild(pill);
+    });
+  }
+
+  function resolveSQLParams(rawSQL) {
+    return rawSQL.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
+      const v = state.sqlParams[name] ?? '';
+      if (/^-?\d+(\.\d+)?$/.test(v)) return v;
+      return `'${String(v).replace(/'/g, "''")}'`;
+    });
   }
 
   function drawERDLines() {
@@ -2673,10 +3063,11 @@
 
   // SQL Console
   async function runSQL() {
-    const sql = $('sqlInput').value.trim();
-    if (!sql) return;
+    const raw = $('sqlInput').value.trim();
+    if (!raw) return;
+    const sql = resolveSQLParams(raw);
     $('sqlStatus').textContent = 'Running...';
-    pushSQLHistory(sql);
+    pushSQLHistory(raw);
 
     try {
       const res = await api('/query', { method: 'POST', body: JSON.stringify({ sql }) });

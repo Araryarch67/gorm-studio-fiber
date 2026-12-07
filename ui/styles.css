@@ -1601,3 +1601,128 @@ button, input, select, textarea, th, td, code, pre, kbd {
 .sql-ac-kind.column { background: var(--link-soft); color: var(--link); }
 .sql-ac-kind.keyword { background: var(--bg-surface); color: var(--text-muted); }
 .sql-ac-kind.func { background: var(--warning-soft); color: var(--warning); }
+
+/* Multi-Tab Workspace Bar */
+.workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 12px 0;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.ws-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ws-tab:hover { color: var(--text); background: var(--bg-hover); }
+.ws-tab.active {
+  color: var(--text);
+  background: var(--bg);
+  border-color: var(--border);
+  font-weight: 500;
+}
+.ws-tab-close { font-size: 13px; color: var(--text-subtle); padding: 0 2px; }
+.ws-tab-close:hover { color: var(--danger); }
+
+/* Right-Click Context Menu */
+.context-menu {
+  position: fixed;
+  z-index: 110;
+  min-width: 190px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+  padding: 4px;
+  backdrop-filter: blur(14px);
+  animation: popIn 0.12s var(--ease);
+}
+.ctx-item {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 9px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  text-align: left;
+}
+.ctx-item:hover { background: var(--bg-active); }
+.ctx-item.danger { color: var(--danger); }
+.ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
+
+/* Smart Cell Previews */
+.color-swatch {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  vertical-align: middle;
+  margin-right: 6px;
+}
+.url-pill {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.form-input.modified {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* SQL Multi-Tab & Params Bar */
+.sql-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px 0;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+.sql-params-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.sql-param-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sql-param-pill input {
+  width: 110px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius-xs);
+  padding: 3px 7px;
+  font-size: 12px;
+  outline: none;
+}
+
+/* ERD Highlight Dimming */
+.erd-node.dimmed { opacity: 0.28; transition: opacity 0.16s; }
+.erd-node.focused { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-md); }

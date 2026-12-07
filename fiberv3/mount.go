@@ -71,8 +71,20 @@ func Register(router fiber.Router, s *gormstudio.Studio, middlewares ...fiber.Ha
 	api := group.Group("/api")
 	api.Get("/info", func(ctx fiber.Ctx) error { return ctx.JSON(target(ctx).Info()) })
 	api.Get("/stats", func(ctx fiber.Ctx) error { return ctx.JSON(target(ctx).Stats()) })
+	api.Get("/schema-diff", func(ctx fiber.Ctx) error { return ctx.JSON(fiber.Map{"diffs": target(ctx).SchemaDiff()}) })
+	api.Get("/export-all", func(ctx fiber.Ctx) error {
+		b, err := target(ctx).ExportAllSQL()
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(gormstudio.APIError{Error: err.Error()})
+		}
+		ctx.Set(fiber.HeaderContentType, "application/sql; charset=utf-8")
+		ctx.Set(fiber.HeaderContentDisposition, `attachment; filename="database_backup.sql"`)
+		return ctx.Send(b)
+	})
 	api.Get("/logs", func(ctx fiber.Ctx) error { return ctx.JSON(s.QueryLogs()) })
 	api.Delete("/logs", func(ctx fiber.Ctx) error { s.ClearQueryLogs(); return ctx.JSON(fiber.Map{"cleared": true}) })
+	api.Get("/audit", func(ctx fiber.Ctx) error { return ctx.JSON(fiber.Map{"entries": s.AuditLogs()}) })
+	api.Delete("/audit", func(ctx fiber.Ctx) error { s.ClearAuditLogs(); return ctx.JSON(fiber.Map{"cleared": true}) })
 
 	api.Post("/refresh", func(ctx fiber.Ctx) error {
 		t := target(ctx)
@@ -116,6 +128,32 @@ func Register(router fiber.Router, s *gormstudio.Studio, middlewares ...fiber.Ha
 			return ctx.Status(statusForErr(err)).JSON(gormstudio.APIError{Error: err.Error()})
 		}
 		return ctx.JSON(fiber.Map{"truncated": true, "table": tbl})
+	})
+
+	api.Post("/models/:table/seed", func(ctx fiber.Ctx) error {
+		var req gormstudio.SeedRequest
+		_ = ctx.Bind().JSON(&req)
+		n, err := target(ctx).SeedFakeRecords(decodeParam(ctx.Params("table")), req.Count)
+		if err != nil {
+			return ctx.Status(statusForErr(err)).JSON(gormstudio.APIError{Error: err.Error()})
+		}
+		return ctx.Status(fiber.StatusCreated).JSON(gormstudio.ImportResponse{Inserted: n})
+	})
+
+	api.Get("/models/:table/distinct", func(ctx fiber.Ctx) error {
+		vals, err := target(ctx).DistinctValues(decodeParam(ctx.Params("table")), ctx.Query("column"))
+		if err != nil {
+			return ctx.Status(fiber.StatusBadRequest).JSON(gormstudio.APIError{Error: err.Error()})
+		}
+		return ctx.JSON(fiber.Map{"values": vals})
+	})
+
+	api.Get("/models/:table/records/:id/relations/:rel", func(ctx fiber.Ctx) error {
+		resp, err := target(ctx).RelationRecords(decodeParam(ctx.Params("table")), decodeParam(ctx.Params("id")), decodeParam(ctx.Params("rel")))
+		if err != nil {
+			return ctx.Status(fiber.StatusBadRequest).JSON(gormstudio.APIError{Error: err.Error()})
+		}
+		return ctx.JSON(resp)
 	})
 
 	api.Get("/models/:table/column-stats", func(ctx fiber.Ctx) error {

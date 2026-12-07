@@ -13,7 +13,23 @@
 [![GORM](https://img.shields.io/badge/GORM-v1.25%2B-10b981?style=flat)](https://gorm.io)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
+<br /><br />
+
+<img src="./docs/screenshots/data-browser.png" alt="GORM Studio for Fiber — Data Browser" width="100%" />
+
 </div>
+
+---
+
+## Screenshots
+
+| Interactive ER Diagram (Crow's Foot + SVG/Mermaid Export) | Database Overview & GORM Schema Diff |
+| :---: | :---: |
+| <img src="./docs/screenshots/er-diagram.png" alt="ER Diagram" /> | <img src="./docs/screenshots/overview.png" alt="Database Overview" /> |
+
+| SQL Console (Autocomplete, Multi-Tab, EXPLAIN & Params) | Data Browser (Smart Pickers, Filters & Soft Delete) |
+| :---: | :---: |
+| <img src="./docs/screenshots/sql-console.png" alt="SQL Console" /> | <img src="./docs/screenshots/data-browser.png" alt="Data Browser" /> |
 
 ---
 
